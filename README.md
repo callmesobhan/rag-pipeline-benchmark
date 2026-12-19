@@ -15,11 +15,11 @@
 
 ---
 
-## ✨ Why `rag-eval-auditor`?
+## ✨ Why `rag-pipeline-benchmark`?
 
 Standard LLM-as-a-judge RAG evaluators (such as vanilla RAGAS) are fast to set up, but in scientific, clinical, legal, and engineering domains they suffer from **six well-documented blind spots**: small-judge variance & self-preference bias, semantic blindness to 1-digit or 10× unit errors, pool-level citation laundering, silent failure on scanned/garbled PDFs, confirmation bias against caveats, and lack of statistical significance testing.
 
-**`rag-eval-auditor`** is a **100% standalone, repo-independent** benchmarking harness that captures **all benefits of RAGAS** while unifying the strongest peer-reviewed innovations from **ARES (NAACL 2024)**, **RAGChecker (NeurIPS 2024)**, **RGB (AAAI 2024)**, and **ALCE (EMNLP 2023)** into one offline-first CLI and Python package:
+**`rag-pipeline-benchmark`** is a **100% standalone, repo-independent** benchmarking harness that captures **all benefits of RAGAS** while unifying the strongest peer-reviewed innovations from **ARES (NAACL 2024)**, **RAGChecker (NeurIPS 2024)**, **RGB (AAAI 2024)**, and **ALCE (EMNLP 2023)** into one offline-first CLI and Python package:
 
 - **🔌 Completely Adapter-Decoupled**: Never pollutes your RAG repo with evaluation dependencies. Register any Python callable or HTTP/OpenAI-compatible RAG endpoint in `<30` lines; optional repo-specific plugins live under `rageval.adapters.contrib`.
 - **🖥️ Offline Local-GPU-First with Hardware Tiers**: Auto-detects your local NVIDIA CUDA GPU, Apple Silicon Metal unified memory, or CPU (`rageval hardware`) and selects the optimal tier from 0 GB CPU deterministic auditing up to 48+ GB dual-judge consensus. Colab & Kaggle notebooks are included strictly as **optional** remote GPU launchers.
