@@ -1,11 +1,11 @@
 <div align="center">
 
-# rag-eval-auditor ⚖️🔬
+# RAG Pipeline Benchmark ⚖️🔬
 
 **The Standalone, Offline Local-GPU-First, Academically Defensible RAG Benchmarking & A/B Auditing Suite**  
 *Evaluate, diagnose, and statistically compare ANY Retrieval-Augmented Generation pipeline across 6 rigorous layers — zero lock-in, zero silent blind spots*
 
-[![CI](https://github.com/callmesobhan/rag-eval-auditor/actions/workflows/ci.yml/badge.svg)](https://github.com/callmesobhan/rag-eval-auditor/actions/workflows/ci.yml)
+[![CI](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-10b981)](#hardware-tier-system-offline-local-gpu-first)
@@ -94,8 +94,8 @@ Run `rageval hardware` to auto-detect your NVIDIA CUDA GPU, Apple Silicon Metal 
 ## 🚀 Quickstart CLI
 
 ```bash
-git clone https://github.com/callmesobhan/rag-eval-auditor.git
-cd rag-eval-auditor
+git clone https://github.com/callmesobhan/rag-pipeline-benchmark.git
+cd rag-pipeline-benchmark
 pip install -e ".[dev]"
 
 # 1. Profile local hardware and see your recommended offline tier
