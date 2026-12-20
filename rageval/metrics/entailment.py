@@ -84,8 +84,21 @@ class EntailmentBackend(Protocol):
         ...
 
 
+def _matched_span(claim: str, aligned_clause: str) -> str:
+    """C4: Return prefix of `aligned_clause` up to the last FIRST-occurrence of every shared content token."""
+    shared = content_tokens(claim) & content_tokens(aligned_clause)
+    if not shared:
+        return aligned_clause
+    end_pos = 0
+    for tok in shared:
+        m = re.search(rf"\b{re.escape(tok)}\b", aligned_clause, re.IGNORECASE)
+        if m and m.end() > end_pos:
+            end_pos = m.end()
+    return aligned_clause[:end_pos] if end_pos > 0 else aligned_clause
+
+
 class LexicalOverlapProxyBackend:
-    """Fast offline deterministic proxy: aligned-clause negation guard, numbers, and lexical overlap.
+    """Fast offline deterministic proxy: matched-span negation guard, numbers, and lexical overlap.
 
     Explicitly named `lexical_overlap_proxy` so reports never misrepresent it as full NLI.
     """
@@ -101,10 +114,11 @@ class LexicalOverlapProxyBackend:
         if not claim_clean or not premise_clean:
             return False
 
-        # B1: Compare negation polarity against the aligned clause only, not the whole premise
+        # B1 + C4: Compare negation polarity between claim and the matched span of the aligned clause only
         aligned_clause = select_aligned_clause(claim_clean, premise_clean)
+        span = _matched_span(claim_clean, aligned_clause)
         claim_neg = bool(_NEGATION_RE.search(claim_clean))
-        clause_neg = bool(_NEGATION_RE.search(aligned_clause))
+        clause_neg = bool(_NEGATION_RE.search(span))
         if claim_neg != clause_neg:
             return False
 

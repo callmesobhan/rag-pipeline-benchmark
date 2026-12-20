@@ -139,14 +139,14 @@ Optional external-repo adapters live under `rageval.adapters.contrib` (`PureRAGA
 ## ⚠️ Honest Limitations, Proxy Disclosure & Known Open Issues
 
 1. **No metric is marked `validated` yet**: In [rageval/metrics/registry.py](rageval/metrics/registry.py), exact arithmetic on gold labels (IR metrics, `citation_validity_rate`) is marked `deterministic_unvalidated`; all heuristic, lexical-proxy, extractor-dependent, and judge metrics are marked `experimental`. Status `validated` is reserved exclusively for metrics calibrated against a future human meta-evaluation set.
-2. **Default entailment backend is a lexical proxy**: `LexicalOverlapProxyBackend` checks aligned-clause negation polarity, entity-bound numbers, and token overlap; it cannot recognize deep semantic paraphrases. Plug in `--entailment-backend nli` (local DeBERTa-v3 MNLI) or `--entailment-backend judge` when semantic paraphrase entailment is required.
-3. **Entity lexicon is a configurable heuristic**: Layer C entity binding uses `_ENTITY_CANONICAL_GROUPS` (overridable via `--entity-lexicon configs/entity_lexicon.yaml`). Unknown entities are marked `unverified` (`numeric_unverified_count`), never `supported`.
+2. **Default entailment backend is a lexical proxy**: `LexicalOverlapProxyBackend` checks matched-span negation polarity within the aligned clause, entity-bound numbers, and token overlap; it cannot recognize deep semantic paraphrases. Plug in `--entailment-backend nli` (local DeBERTa-v3 MNLI) or `--entailment-backend judge` when semantic paraphrase entailment is required.
+3. **Entity lexicon coverage**: Numeric support depends on the entity lexicon coverage (`configs/entity_lexicon.yaml`, overridable via `--entity-lexicon`); numbers about entities outside it are reported as `unverified` (`numeric_unverified_count`), never `supported`.
 4. **Starter dataset size (10 cases)**: `datasets/starter_medical_physics_and_general.jsonl` is a smoke/diagnostic suite, not a powered statistical benchmark. The A/B report automatically flags underpowered comparisons (`min_attainable_p >= 0.05`).
 5. **Holistic judge metrics vs. RAGAS**: `metrics/ragas_bridge.py` issues single-prompt holistic rubric queries (`holistic_*`); it does not invoke the external `ragas` package.
-6. **PPI++ validity assumption**: `ppi_calibrated_ci` and `ppi_paired_difference_ci` provide valid 95% CIs for the aggregate mean *only* when the human calibration set is an i.i.d. random sample from the evaluated distribution.
+6. **PPI++ validity & returned flags**: `ppi_calibrated_ci` and `ppi_paired_difference_ci` provide valid 95% CIs for the aggregate mean *only* when the human calibration set is an i.i.d. random sample from the evaluated distribution. The diagnostic flags `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are **returned fields** on `PPICalibratedEstimate`, not printed warnings.
 7. **Known open issues (tracked for next release)**:
    - primary-metric pre-registration in YAML configs;
-   - wiring PPI++ and position-bias auditing into the CLI and report;
+   - wiring PPI++ and position-bias auditing into the CLI and report (printing a warning line whenever `small_sample_warning`, `estimate_out_of_range`, or `ci_exceeds_bounds` is true);
    - inter-judge κ on native categorical verdicts instead of the 0.7 continuous threshold;
    - propagating `context_truncated` flags into records and reports;
    - passing a live judge into `rageval generate-dataset`;

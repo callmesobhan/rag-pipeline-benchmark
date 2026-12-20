@@ -372,6 +372,7 @@ class BenchmarkRunner:
             "citation_f1": cit_audit.citation_f1,
             "uncited_factual_claim_rate": cit_audit.uncited_factual_claim_rate,
             "citation_laundering_count": float(cit_audit.citation_laundering_count),
+            "entailment_unverified_count": float(cit_audit.entailment_unverified_count),
             "ingestion_coverage_pct": ingestion_coverage_pct,
             "effective_recall": eff_recall,
             "counter_evidence_precision": ce_audit.precision,
@@ -469,8 +470,10 @@ class BenchmarkRunner:
             "contains_mock",
         )
         prior_manifest_history: list[dict[str, Any]] = []
+        prev_contains_mock = False
         if resume and manifest_path.exists():
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+            prev_contains_mock = bool(prev.get("contains_mock", False))
             if not force_resume:
                 for key in compared_keys:
                     if prev.get(key) != manifest.get(key):
@@ -538,6 +541,10 @@ class BenchmarkRunner:
                 append_checkpoint_record(records_path, rec)
                 pipeline_records.append(rec)
 
+            unknown_prov_n = sum(1 for r in pipeline_records if r.provenance_unknown)
+            if unknown_prov_n > 0:
+                extra_warnings.append(f"PROVENANCE_UNKNOWN_RECORDS: {unknown_prov_n}")
+
             records_by_pipeline[adapter.name] = pipeline_records
             pipeline_summaries[adapter.name] = self._summarize_pipeline(
                 adapter_name=adapter.name,
@@ -548,11 +555,17 @@ class BenchmarkRunner:
                 extra_warnings=extra_warnings,
             )
 
-        # B8.2: contains_mock is True if current config is mock OR ANY record (including resumed) is mock
-        contains_mock = current_is_mock or any(
-            r.is_mock for recs in records_by_pipeline.values() for r in recs
+        # B8.2 + C2.3: sticky watermark across forced resume & legacy mock inference
+        contains_mock = (
+            current_is_mock
+            or prev_contains_mock
+            or any(r.is_mock for recs in records_by_pipeline.values() for r in recs)
+        )
+        provenance_unknown_total = sum(
+            1 for recs in records_by_pipeline.values() for r in recs if r.provenance_unknown
         )
         manifest["contains_mock"] = contains_mock
+        manifest["provenance_unknown_records"] = provenance_unknown_total
         if prior_manifest_history:
             manifest["manifest_history"] = prior_manifest_history
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

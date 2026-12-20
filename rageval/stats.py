@@ -322,6 +322,7 @@ class PPICalibratedEstimate:
     sampling_plan: str
     small_sample_warning: bool = False
     estimate_out_of_range: bool = False
+    ci_exceeds_bounds: bool = False
     warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -338,7 +339,11 @@ def ppi_calibrated_ci(
     metric_bounds: tuple[float, float] = (0.0, 1.0),
     z_critical: float = 1.959964,
 ) -> PPICalibratedEstimate:
-    """Compute PPI / PPI++ (Angelopoulos et al. 2023; ARES NAACL 2024) rectified mean & 95% CI."""
+    """Compute PPI / PPI++ (Angelopoulos et al. 2023; ARES NAACL 2024) rectified mean & 95% CI.
+
+    Note (C5): `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are
+    returned fields on `PPICalibratedEstimate`, not printed warnings. Intervals are never clipped.
+    """
     if len(unlabeled_judge_scores) < 2:
         raise ValueError("unlabeled_judge_scores must have at least 2 elements (n_unlab >= 2)")
     if len(calib_human_scores) != len(calib_judge_scores) or len(calib_human_scores) < 2:
@@ -372,10 +377,12 @@ def ppi_calibrated_ci(
     if math.isclose(se_ppi, 0.0, abs_tol=1e-12):
         ci_lo: float | None = None
         ci_hi: float | None = None
+        ci_exceeds = False
         warn: str | None = "degenerate_variance"
     else:
         ci_lo = round(theta_ppi - z_critical * se_ppi, 4)
         ci_hi = round(theta_ppi + z_critical * se_ppi, 4)
+        ci_exceeds = (ci_lo < lo_b) or (ci_hi > hi_b)
         warn = None
 
     return PPICalibratedEstimate(
@@ -390,6 +397,7 @@ def ppi_calibrated_ci(
         sampling_plan=sampling_plan,
         small_sample_warning=small_sample,
         estimate_out_of_range=out_of_range,
+        ci_exceeds_bounds=ci_exceeds,
         warning=warn,
     )
 
@@ -407,7 +415,11 @@ def ppi_paired_difference_ci(
     metric_bounds: tuple[float, float] = (-1.0, 1.0),
     z_critical: float = 1.959964,
 ) -> PPICalibratedEstimate:
-    """Paired-difference PPI++ estimator for A/B mean difference `(B - A)` (B9)."""
+    """Paired-difference PPI++ estimator for A/B mean difference `(B - A)` (B9, C5).
+
+    `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are returned fields
+    on `PPICalibratedEstimate`, not printed warnings.
+    """
     if len(unlabeled_judge_a) != len(unlabeled_judge_b) or len(unlabeled_judge_a) < 2:
         raise ValueError("unlabeled_judge_a and unlabeled_judge_b must have equal length >= 2")
     if not (len(calib_human_a) == len(calib_human_b) == len(calib_judge_a) == len(calib_judge_b)) or len(calib_human_a) < 2:

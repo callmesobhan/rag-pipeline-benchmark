@@ -265,6 +265,7 @@ def audit_citations(
 
     total_citations = 0
     valid_citations = 0
+    evaluated_citations = 0
     relevant_individual_citations = 0
     cited_claims_evaluated = 0
     cited_claims_entailed = 0
@@ -289,7 +290,9 @@ def audit_citations(
         entailed_by_other = False
 
         if raw_refs:
-            cited_claims_evaluated += 1
+            # Invalid refs are definitively irrelevant (never unverified)
+            evaluated_citations += len(invalid_refs)
+
             if resolved_ranks:
                 concat_cited = "\n".join(by_rank[r].text for r in resolved_ranks if r in by_rank)
                 concat_verdict = _check_entails(sent, concat_cited)
@@ -297,23 +300,45 @@ def audit_citations(
                     r: _check_entails(sent, by_rank[r].text) for r in resolved_ranks if r in by_rank
                 }
                 if concat_verdict is None and all(v is None for v in per_rank_verdicts.values()):
+                    # C3.1: Exclude unverified (None) claims from recall & precision denominators
                     entailed_by_cited = None
                     entailment_unverified_count += 1
                 else:
+                    cited_claims_evaluated += 1
                     full_entails = bool(concat_verdict is True or any(v is True for v in per_rank_verdicts.values()))
                     entailed_by_cited = full_entails
 
-                    # ALCE necessity test for Citation Precision (Gao et al., EMNLP 2023)
+                    # ALCE necessity test for Citation Precision (C3.3: exclude tokens whose verdict is None)
                     for r, alone_verdict in per_rank_verdicts.items():
                         if alone_verdict is True:
+                            evaluated_citations += 1
                             relevant_individual_citations += 1
-                        elif full_entails and len(resolved_ranks) > 1:
-                            without_r = "\n".join(
-                                by_rank[other].text for other in resolved_ranks if other != r and other in by_rank
-                            )
-                            if _check_entails(sent, without_r) is False:
-                                relevant_individual_citations += 1
+                        elif alone_verdict is False:
+                            if full_entails and len(resolved_ranks) > 1:
+                                without_r = "\n".join(
+                                    by_rank[other].text for other in resolved_ranks if other != r and other in by_rank
+                                )
+                                without_verdict = _check_entails(sent, without_r)
+                                if without_verdict is None:
+                                    continue  # C3.3: unverified necessity -> exclude token
+                                evaluated_citations += 1
+                                if without_verdict is False:
+                                    relevant_individual_citations += 1
+                            else:
+                                evaluated_citations += 1
+                        else:
+                            # alone_verdict is None: only check necessity if full_entails and multi-citation
+                            if full_entails and len(resolved_ranks) > 1:
+                                without_r = "\n".join(
+                                    by_rank[other].text for other in resolved_ranks if other != r and other in by_rank
+                                )
+                                without_verdict = _check_entails(sent, without_r)
+                                if without_verdict is not None:
+                                    evaluated_citations += 1
+                                    if without_verdict is False:
+                                        relevant_individual_citations += 1
             else:
+                cited_claims_evaluated += 1
                 entailed_by_cited = False
 
             if entailed_by_cited is True:
@@ -337,7 +362,7 @@ def audit_citations(
         )
 
     if total_citations == 0 and total_factual > 0 and is_answerable:
-        # P0-6: Factual answer with zero citations scores 0.0 on citation F1 (cannot escape denominator)
+        # P0-6 & C3.5: Factual answer with zero citations scores 0.0 (uncited, not unverified)
         validity_rate = 0.0
         entailment_rate = 0.0
         cit_precision = 0.0
@@ -350,8 +375,8 @@ def audit_citations(
             else None
         )
         cit_precision = (
-            round(relevant_individual_citations / total_citations, 4)
-            if total_citations > 0
+            round(relevant_individual_citations / evaluated_citations, 4)
+            if evaluated_citations > 0
             else None
         )
         cit_f1 = None

@@ -217,6 +217,7 @@ class EvalRecord:
     status: str = "ok"  # "ok" | "error"
     error: str | None = None
     is_mock: bool = False
+    provenance_unknown: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -232,21 +233,50 @@ class EvalRecord:
             "status": self.status,
             "error": self.error,
             "is_mock": self.is_mock,
+            "provenance_unknown": self.provenance_unknown,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EvalRecord:
+        resp = RAGResponse.from_dict(data["response"])
+        diagnostics = dict(data.get("diagnostics") or {})
+        if "is_mock" in data:
+            is_mock = bool(data["is_mock"])
+            provenance_unknown = bool(data.get("provenance_unknown", False))
+        else:
+            # C2: Infer mock provenance for legacy records written before `is_mock` existed
+            mi = resp.model_info or {}
+            adapter_val = str(mi.get("adapter") or "").lower()
+            gen_val = str(mi.get("generator") or "").lower()
+            diag_blob = str(diagnostics).lower()
+            inferred_mock = (
+                adapter_val == "mock"
+                or gen_val.startswith("mock")
+                or "mockjudge" in diag_blob
+                or "llm_judge:mock" in diag_blob
+            )
+            if inferred_mock:
+                is_mock = True
+                provenance_unknown = False
+            elif not mi:
+                is_mock = False
+                provenance_unknown = True
+            else:
+                is_mock = False
+                provenance_unknown = False
+
         return cls(
             run_id=str(data["run_id"]),
             pipeline_name=str(data["pipeline_name"]),
             case_id=str(data["case_id"]),
             track=str(data.get("track", "standard")),
             question=str(data["question"]),
-            response=RAGResponse.from_dict(data["response"]),
+            response=resp,
             metrics=dict(data.get("metrics") or {}),
-            diagnostics=dict(data.get("diagnostics") or {}),
+            diagnostics=diagnostics,
             warnings=list(data.get("warnings") or []),
             status=str(data.get("status", "ok")),
             error=data.get("error"),
-            is_mock=bool(data.get("is_mock", False)),
+            is_mock=is_mock,
+            provenance_unknown=provenance_unknown,
         )

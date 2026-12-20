@@ -58,6 +58,7 @@ METRIC_REGISTRY: dict[str, MetricSpec] = {
     "citation_f1": MetricSpec("citation_f1", "Cit F1", "answerable", "zero", "lexical_proxy", "experimental"),
     "uncited_factual_claim_rate": MetricSpec("uncited_factual_claim_rate", "Uncited", "answerable", "exclude", "deterministic_exact", "experimental", higher_is_better=False),
     "citation_laundering_count": MetricSpec("citation_laundering_count", "Laundering", "all", "zero", "lexical_proxy", "experimental", higher_is_better=False),
+    "entailment_unverified_count": MetricSpec("entailment_unverified_count", "Entail Unver", "answerable", "exclude", "lexical_proxy", "experimental", higher_is_better=False),
     # Layer E — Ingestion & Per-Question Effective Recall
     "ingestion_coverage_pct": MetricSpec("ingestion_coverage_pct", "Corpus Cov%", "all", "exclude", "deterministic_exact", "experimental"),
     "effective_recall": MetricSpec("effective_recall", "Eff Rec", "gold_ir", "zero", "deterministic_exact", "experimental"),

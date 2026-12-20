@@ -255,8 +255,47 @@ def normalize_quantity(value: float, unit: str) -> tuple[float, str, str]:
     return (value * factor, canonical_unit, dimension)
 
 
+_ANAPHORIC_OR_ATTRIBUTE_TOKENS: set[str] = {
+    # Pronouns & determiners
+    "it", "this", "that", "which", "these", "those", "both",
+    # Attribute & measurement words
+    "value", "limit", "constraint", "dose", "rate", "mean", "median",
+    "maximum", "minimum", "dmax", "dmean", "d90", "d2cc",
+    "v70", "v75", "v60", "v50", "v40",
+    # Time & state words
+    "baseline", "after", "before", "follow-up", "months", "years", "weeks",
+    "actual", "reported", "observed",
+}
+
+_DOSE_VOL_ATTR_RE = re.compile(r"^[vd]\d+(?:cc)?$", re.IGNORECASE)
+
+_SUBJECT_STOP_VERB_RE = re.compile(
+    r"\b(?:was|were|is|are|reached|fell|rose|decreased|increased|remained|measured)\b",
+    re.IGNORECASE,
+)
+
+_FUNCTION_WORDS: set[str] = {
+    "the", "a", "an", "of", "in", "on", "at", "to", "for", "with", "from",
+    "by", "as", "and", "or", "but", "than", "per",
+}
+
+
+def _subject_span_is_anaphoric(clause_prefix: str) -> bool:
+    """C1: True iff the subject span (clause start to first verb or number) has no own subject noun."""
+    verb_match = _SUBJECT_STOP_VERB_RE.search(clause_prefix)
+    subj_text = clause_prefix[: verb_match.start()] if verb_match else clause_prefix
+    toks = re.findall(r"[a-z0-9][a-z0-9_-]*", subj_text.lower())
+    non_func = [t for t in toks if t not in _FUNCTION_WORDS and not t.isdigit()]
+    if not non_func:
+        return True
+    return all(
+        (t in _ANAPHORIC_OR_ATTRIBUTE_TOKENS or bool(_DOSE_VOL_ATTR_RE.match(t)))
+        for t in non_func
+    )
+
+
 def _extract_clause_context(text: str, start: int, end: int) -> str:
-    """Bind a number to the enclosing clause (B2.2); inherit same-sentence antecedent only if clause has no entity."""
+    """Bind a number to the enclosing clause (B2.2); inherit earlier entity ONLY for true anaphora (C1)."""
     lo = 0
     hi = len(text)
     for m in _CLAUSE_BOUNDARY_RE.finditer(text):
@@ -270,18 +309,20 @@ def _extract_clause_context(text: str, start: int, end: int) -> str:
     filtered = [t for t in tokens if t not in _STOPWORDS and not t.isdigit()]
     ctx = " ".join(dict.fromkeys(filtered[:12]))
 
-    # If the clause is anaphoric (e.g. "; the actual constraint is 45 Gy") with no lexicon entity,
-    # look back within the same sentence (before `lo`) for the subject entity.
+    # C1: Inherit earlier same-sentence entity ONLY if the clause has no lexicon entity AND
+    # its subject span (up to the first verb or number) is purely anaphoric/attributive.
     if not _canonical_entities(ctx):
-        sent_lo = max(text.rfind(".", 0, start), text.rfind("\n", 0, start))
-        sent_lo = 0 if sent_lo < 0 else sent_lo + 1
-        if sent_lo < lo:
-            prior = text[sent_lo:lo].lower()
-            prior_ents = _canonical_entities(prior)
-            if prior_ents:
-                prior_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prior)
-                prior_filtered = [t for t in prior_toks if t not in _STOPWORDS and not t.isdigit()]
-                ctx = " ".join(dict.fromkeys((filtered + prior_filtered)[:12]))
+        clause_prefix = text[lo:start]
+        if _subject_span_is_anaphoric(clause_prefix):
+            sent_lo = max(text.rfind(".", 0, start), text.rfind("\n", 0, start))
+            sent_lo = 0 if sent_lo < 0 else sent_lo + 1
+            if sent_lo < lo:
+                prior = text[sent_lo:lo].lower()
+                prior_ents = _canonical_entities(prior)
+                if prior_ents:
+                    prior_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prior)
+                    prior_filtered = [t for t in prior_toks if t not in _STOPWORDS and not t.isdigit()]
+                    ctx = " ".join(dict.fromkeys((filtered + prior_filtered)[:12]))
     return ctx
 
 

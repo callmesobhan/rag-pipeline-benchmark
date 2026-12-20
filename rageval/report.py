@@ -27,6 +27,7 @@ LEADERBOARD_METRICS = [
     ("citation_recall", "Cit Rec"),
     ("citation_f1", "Cit F1"),
     ("uncited_factual_claim_rate", "Uncited"),
+    ("entailment_unverified_count", "Entail Unver"),
     ("holistic_faithfulness", "Faithful (Judge)"),
     ("holistic_answer_relevancy", "Relevancy (Judge)"),
     ("holistic_answer_correctness", "Correct (Judge)"),
