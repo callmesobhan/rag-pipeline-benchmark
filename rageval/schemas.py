@@ -255,10 +255,13 @@ class EvalRecord:
                 or "mockjudge" in diag_blob
                 or "llm_judge:mock" in diag_blob
             )
+            has_identity = bool(str(mi.get("adapter") or "").strip()) or bool(
+                str(mi.get("generator") or "").strip()
+            )
             if inferred_mock:
                 is_mock = True
                 provenance_unknown = False
-            elif not mi:
+            elif not has_identity:
                 is_mock = False
                 provenance_unknown = True
             else:

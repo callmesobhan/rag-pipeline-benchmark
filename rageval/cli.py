@@ -156,6 +156,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         ingest_corpus=not args.skip_ingest,
         resume=not args.no_resume,
         force_resume=bool(args.force_resume),
+        overwrite=bool(args.overwrite),
     )
     paths = write_reports(result, output_root / result.run_id)
     print(render_markdown_report(result))
@@ -235,6 +236,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-ingest", action="store_true", help="Skip adapter.ingest(corpus_dir).")
     p_run.add_argument("--no-resume", action="store_true", help="Do not resume from existing JSONL checkpoints.")
     p_run.add_argument("--force-resume", action="store_true", help="Allow resuming even if run_manifest.json differs.")
+    p_run.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="With --no-resume, archive any existing run directory to <run_id>.archived-<UTC>/ and start clean.",
+    )
     p_run.add_argument("--no-strict-hash", action="store_true", help="Skip SHA-256 dataset verification.")
     p_run.set_defaults(func=_cmd_run)
 

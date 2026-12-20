@@ -102,6 +102,9 @@ rageval run --config configs/compare.yaml --allow-mock --run-id demo_v1
 
 # 4. Run a real pipeline config (no --allow-mock needed; exits with error if any mock component is present)
 rageval run --config my_pipelines.yaml --tier tier_0_cpu_deterministic --run-id real_audit_v1
+
+# 5. Re-run the same --run-id cleanly from scratch (archives old run to <run_id>.archived-<UTC>/)
+rageval run --config my_pipelines.yaml --no-resume --overwrite --run-id real_audit_v1
 ```
 
 ---
@@ -140,7 +143,7 @@ Optional external-repo adapters live under `rageval.adapters.contrib` (`PureRAGA
 
 1. **No metric is marked `validated` yet**: In [rageval/metrics/registry.py](rageval/metrics/registry.py), exact arithmetic on gold labels (IR metrics, `citation_validity_rate`) is marked `deterministic_unvalidated`; all heuristic, lexical-proxy, extractor-dependent, and judge metrics are marked `experimental`. Status `validated` is reserved exclusively for metrics calibrated against a future human meta-evaluation set.
 2. **Default entailment backend is a lexical proxy**: `LexicalOverlapProxyBackend` checks matched-span negation polarity within the aligned clause, entity-bound numbers, and token overlap; it cannot recognize deep semantic paraphrases. Plug in `--entailment-backend nli` (local DeBERTa-v3 MNLI) or `--entailment-backend judge` when semantic paraphrase entailment is required.
-3. **Entity lexicon coverage**: Numeric support depends on the entity lexicon coverage (`configs/entity_lexicon.yaml`, overridable via `--entity-lexicon`); numbers about entities outside it are reported as `unverified` (`numeric_unverified_count`), never `supported`.
+3. **Entity lexicon coverage & ambiguous anaphora**: Numeric support depends on the entity lexicon coverage (`configs/entity_lexicon.yaml`, overridable via `--entity-lexicon`); numbers about entities outside it are reported as `unverified` (`numeric_unverified_count`), never `supported`. Ambiguous anaphora (clauses with two or more candidate entity groups earlier in the same sentence) is reported as `unverified` by design.
 4. **Starter dataset size (10 cases)**: `datasets/starter_medical_physics_and_general.jsonl` is a smoke/diagnostic suite, not a powered statistical benchmark. The A/B report automatically flags underpowered comparisons (`min_attainable_p >= 0.05`).
 5. **Holistic judge metrics vs. RAGAS**: `metrics/ragas_bridge.py` issues single-prompt holistic rubric queries (`holistic_*`); it does not invoke the external `ragas` package.
 6. **PPI++ validity & returned flags**: `ppi_calibrated_ci` and `ppi_paired_difference_ci` provide valid 95% CIs for the aggregate mean *only* when the human calibration set is an i.i.d. random sample from the evaluated distribution. The diagnostic flags `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are **returned fields** on `PPICalibratedEstimate`, not printed warnings.

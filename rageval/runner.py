@@ -7,6 +7,7 @@ import itertools
 import json
 import platform
 import re
+import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -425,7 +426,11 @@ class BenchmarkRunner:
         ingest_corpus: bool = True,
         resume: bool = True,
         force_resume: bool = False,
+        overwrite: bool = False,
     ) -> BenchmarkResult:
+        if overwrite and resume:
+            raise ValueError("Cannot pass both overwrite=True and resume=True (contradictory flags).")
+
         current_is_mock = self._has_mock_components(adapters)
         if current_is_mock and not self.allow_mock:
             raise ValueError(
@@ -435,6 +440,26 @@ class BenchmarkRunner:
 
         rid = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
         run_dir = self.output_root / rid
+
+        # D3: Non-resume run into an existing run directory must refuse or archive the old run
+        if not resume and run_dir.exists():
+            has_existing = (run_dir / "run_manifest.json").exists() or any(
+                run_dir.rglob("records.jsonl")
+            )
+            if has_existing:
+                if not overwrite:
+                    raise ValueError(
+                        f"Run directory {run_dir} already exists; use a new --run-id, --resume, "
+                        "or --overwrite (archives the old run)."
+                    )
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                archive_dir = self.output_root / f"{rid}.archived-{ts}"
+                suffix = 1
+                while archive_dir.exists():
+                    archive_dir = self.output_root / f"{rid}.archived-{ts}-{suffix}"
+                    suffix += 1
+                shutil.move(str(run_dir), str(archive_dir))
+
         run_dir.mkdir(parents=True, exist_ok=True)
 
         cases_fp = _cases_fingerprint(cases)

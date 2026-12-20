@@ -290,9 +290,6 @@ def audit_citations(
         entailed_by_other = False
 
         if raw_refs:
-            # Invalid refs are definitively irrelevant (never unverified)
-            evaluated_citations += len(invalid_refs)
-
             if resolved_ranks:
                 concat_cited = "\n".join(by_rank[r].text for r in resolved_ranks if r in by_rank)
                 concat_verdict = _check_entails(sent, concat_cited)
@@ -300,11 +297,12 @@ def audit_citations(
                     r: _check_entails(sent, by_rank[r].text) for r in resolved_ranks if r in by_rank
                 }
                 if concat_verdict is None and all(v is None for v in per_rank_verdicts.values()):
-                    # C3.1: Exclude unverified (None) claims from recall & precision denominators
+                    # C3.1 + D4.1: Exclude unverified claims AND all their citation tokens (valid & invalid)
                     entailed_by_cited = None
                     entailment_unverified_count += 1
                 else:
                     cited_claims_evaluated += 1
+                    evaluated_citations += len(invalid_refs)
                     full_entails = bool(concat_verdict is True or any(v is True for v in per_rank_verdicts.values()))
                     entailed_by_cited = full_entails
 
@@ -339,6 +337,7 @@ def audit_citations(
                                         relevant_individual_citations += 1
             else:
                 cited_claims_evaluated += 1
+                evaluated_citations += len(invalid_refs)
                 entailed_by_cited = False
 
             if entailed_by_cited is True:

@@ -209,6 +209,7 @@ class NumericQuantity:
     comparator: str = "="
     range_high: float | None = None
     canonical_range_high: float | None = None
+    ambiguous_entity: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -294,8 +295,11 @@ def _subject_span_is_anaphoric(clause_prefix: str) -> bool:
     )
 
 
-def _extract_clause_context(text: str, start: int, end: int) -> str:
-    """Bind a number to the enclosing clause (B2.2); inherit earlier entity ONLY for true anaphora (C1)."""
+def _extract_clause_context(text: str, start: int, end: int) -> tuple[str, bool]:
+    """Bind a number to the enclosing clause (B2.2); inherit earlier entity ONLY for unambiguous anaphora (C1, D1).
+
+    Returns `(context_str, ambiguous_entity)`.
+    """
     lo = 0
     hi = len(text)
     for m in _CLAUSE_BOUNDARY_RE.finditer(text):
@@ -308,9 +312,10 @@ def _extract_clause_context(text: str, start: int, end: int) -> str:
     tokens = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", snippet)
     filtered = [t for t in tokens if t not in _STOPWORDS and not t.isdigit()]
     ctx = " ".join(dict.fromkeys(filtered[:12]))
+    ambiguous = False
 
-    # C1: Inherit earlier same-sentence entity ONLY if the clause has no lexicon entity AND
-    # its subject span (up to the first verb or number) is purely anaphoric/attributive.
+    # C1 + D1: Inherit earlier same-sentence entity ONLY if the clause has no lexicon entity,
+    # its subject span is purely anaphoric, AND exactly one distinct entity group precedes it.
     if not _canonical_entities(ctx):
         clause_prefix = text[lo:start]
         if _subject_span_is_anaphoric(clause_prefix):
@@ -319,11 +324,13 @@ def _extract_clause_context(text: str, start: int, end: int) -> str:
             if sent_lo < lo:
                 prior = text[sent_lo:lo].lower()
                 prior_ents = _canonical_entities(prior)
-                if prior_ents:
+                if len(prior_ents) == 1:
                     prior_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prior)
                     prior_filtered = [t for t in prior_toks if t not in _STOPWORDS and not t.isdigit()]
                     ctx = " ".join(dict.fromkeys((filtered + prior_filtered)[:12]))
-    return ctx
+                elif len(prior_ents) >= 2:
+                    ambiguous = True
+    return ctx, ambiguous
 
 
 def _detect_prose_comparator(text: str, start: int, explicit_comp: str | None) -> str:
@@ -391,7 +398,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         unit = match.group("unit")
         c_lo, c_unit, dim = normalize_quantity(lo_val, unit)
         c_hi, _, _ = normalize_quantity(hi_val, unit)
-        ctx = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig = _extract_clause_context(text, match.start(), match.end())
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -404,6 +411,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 raw_text=match.group(0),
                 range_high=hi_val,
                 canonical_range_high=c_hi,
+                ambiguous_entity=ambig,
             )
         )
 
@@ -418,7 +426,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         except ValueError:
             continue
         c_val, c_unit, dim = normalize_quantity(val, unit)
-        ctx = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig = _extract_clause_context(text, match.start(), match.end())
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -430,6 +438,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 entity_context=ctx,
                 raw_text=match.group(0).strip(),
                 comparator=comp,
+                ambiguous_entity=ambig,
             )
         )
 
@@ -442,7 +451,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
             continue
         val = float(match.group("value"))
         dim = f"stat_{label.split('-')[0]}"
-        ctx = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig = _extract_clause_context(text, match.start(), match.end())
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -454,6 +463,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 entity_context=ctx,
                 raw_text=match.group(0).strip(),
                 comparator=comp,
+                ambiguous_entity=ambig,
             )
         )
 
@@ -461,7 +471,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         if _overlaps(match.start(), match.end()):
             continue
         val = float(match.group("value"))
-        ctx = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig = _extract_clause_context(text, match.start(), match.end())
         found.append(
             NumericQuantity(
                 value=val,
@@ -471,6 +481,7 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 dimension="ratio",
                 entity_context=ctx,
                 raw_text=match.group(0),
+                ambiguous_entity=ambig,
             )
         )
 
@@ -712,6 +723,28 @@ def audit_numeric_fidelity(
             continue
 
         evaluated_count += 1
+
+        # D1.5 precedence: if value+dimension matches an ambiguous-anaphora evidence quantity,
+        # classify as unverified (never supported and never contradicted).
+        if any(
+            ev.ambiguous_entity
+            and (
+                ev.dimension == q.dimension
+                or (ev.dimension in _COMPATIBLE_DOSE_DIMS and q.dimension in _COMPATIBLE_DOSE_DIMS)
+            )
+            and _values_match(q, ev, rel_tol=rel_tol)
+            for ev in broad_pool
+        ):
+            unverified.append(
+                {
+                    "answer_raw": q.raw_text,
+                    "canonical": f"{q.canonical_value:g} {q.canonical_unit}",
+                    "dimension": q.dimension,
+                    "entity_context": q.entity_context,
+                    "reason": "ambiguous_anaphora",
+                }
+            )
+            continue
 
         # Contradiction ONLY when same dimension AND positive entity match in lexicon
         same_dim_pos = [
