@@ -1,4 +1,11 @@
-"""Layer F — Adversarial Counter-Evidence & Style-Aware Promptability Calibration."""
+"""Layer F — Adversarial Counter-Evidence & Instruction-Following Style Check.
+
+Fixes P0-5:
+- Counter-evidence matching is strictly one-to-one per returned item; any item that triggers
+  a cross-entity `false_positive_trap` is disqualified as a true positive and penalized as
+  a false positive in Precision and F1.
+- Style/length bounds are configurable rather than hard-coded only.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +15,7 @@ from typing import Any
 
 from rageval.schemas import CounterEvidenceExpectation, RetrievedChunk
 
-LENGTH_BOUNDS: dict[str, tuple[int, int]] = {
+DEFAULT_LENGTH_BOUNDS: dict[str, tuple[int, int]] = {
     "shorter": (5, 75),
     "balanced": (30, 260),
     "longer": (120, 900),
@@ -69,7 +76,7 @@ def evaluate_counter_evidence(
     counter_evidence: list[dict[str, Any]] | None,
     expectation: CounterEvidenceExpectation | None,
 ) -> CounterEvidenceAudit:
-    """Score counter-evidence retrieval against true contradictions and cross-entity traps."""
+    """Score counter-evidence retrieval with strict trap disqualification and FP penalties."""
     if expectation is None:
         return CounterEvidenceAudit(
             precision=None,
@@ -84,25 +91,29 @@ def evaluate_counter_evidence(
     expected = [e.lower() for e in expectation.expected_contradictions]
     traps = [t.lower() for t in expectation.false_positive_traps]
 
-    # Match expected true contradictions
+    # Identify which returned items triggered any cross-entity trap (disqualified as TPs!)
+    item_triggers_trap: list[bool] = [
+        any(trap_kw in r_text for trap_kw in traps) for r_text in returned_texts
+    ]
+    traps_triggered = sum(
+        1 for trap_kw in traps if any(trap_kw in r_text for r_text in returned_texts)
+    )
+
+    # Match ONLY trap-free returned items to expected contradictions
     matched_expected: set[int] = set()
     matched_returned_as_tp: set[int] = set()
-    for e_idx, exp_kw in enumerate(expected):
-        for r_idx, r_text in enumerate(returned_texts):
-            if exp_kw in r_text:
-                matched_expected.add(e_idx)
-                matched_returned_as_tp.add(r_idx)
-
-    # Check false-positive traps (e.g., Kidney Gy vs Spinal Cord Gy cross-entity comparisons)
-    traps_triggered = 0
-    for trap_kw in traps:
-        if any(trap_kw in r_text for r_text in returned_texts):
-            traps_triggered += 1
+    for r_idx, r_text in enumerate(returned_texts):
+        if item_triggers_trap[r_idx]:
+            continue
+        item_hits = [e_idx for e_idx, exp_kw in enumerate(expected) if exp_kw in r_text]
+        if item_hits:
+            matched_returned_as_tp.add(r_idx)
+            matched_expected.update(item_hits)
 
     tp_expected = len(matched_expected)
     tp_returned = len(matched_returned_as_tp)
     fn = len(expected) - tp_expected
-    fp = len(returned) - tp_returned
+    fp = len(returned) - tp_returned  # includes every trap-triggered item
 
     precision = round(tp_returned / len(returned), 4) if returned else (1.0 if not expected else 0.0)
     recall = round(tp_expected / len(expected), 4) if expected else 1.0
@@ -148,11 +159,13 @@ def evaluate_style_calibration(
     *,
     style: str = "standard",
     length: str = "balanced",
+    length_bounds: dict[str, tuple[int, int]] | None = None,
 ) -> StyleCalibrationAudit:
-    """Audit promptability compliance and flag metrics known to be distorted by style modes."""
+    """Instruction-following check for length/format compliance (not a factual quality metric)."""
+    bounds = length_bounds or DEFAULT_LENGTH_BOUNDS
     words = answer.split()
     word_count = len(words)
-    lo, hi = LENGTH_BOUNDS.get(length, (10, 500))
+    lo, hi = bounds.get(length, (10, 500))
     length_compliant = lo <= word_count <= hi
 
     lines = [ln for ln in answer.splitlines() if ln.strip()]
@@ -174,15 +187,15 @@ def evaluate_style_calibration(
     elif style == "citations_only":
         verbatim_ratio = _compute_verbatim_quote_ratio(answer, retrieved_chunks)
         format_compliant = verbatim_ratio >= 0.4
-        distorted.append("answer_relevancy")
+        distorted.append("holistic_answer_relevancy")
         notes.append(
-            "Flagged `answer_relevancy` as style-distorted for `citations_only` verbatim mode."
+            "Flagged `holistic_answer_relevancy` as style-distorted for `citations_only` verbatim mode."
         )
 
     if length == "shorter":
-        if "answer_relevancy" not in distorted:
-            distorted.append("answer_relevancy")
-        notes.append("Flagged `answer_relevancy` as potentially distorted by concise `shorter` length.")
+        if "holistic_answer_relevancy" not in distorted:
+            distorted.append("holistic_answer_relevancy")
+        notes.append("Flagged `holistic_answer_relevancy` as potentially distorted by concise `shorter` length.")
 
     score = 0.5 * (1.0 if length_compliant else 0.0) + 0.5 * (1.0 if format_compliant else 0.0)
     return StyleCalibrationAudit(

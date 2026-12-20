@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,14 @@ from rageval.judges.base import JudgeClient
 from rageval.judges.consensus import DualJudgeConsensus
 from rageval.judges.mock import MockJudgeClient
 from rageval.judges.openai_compat import OpenAICompatJudgeClient
+from rageval.metrics.entailment import (
+    EntailmentBackend,
+    JudgeEntailmentBackend,
+    LexicalOverlapProxyBackend,
+    NLIEntailmentBackend,
+)
 from rageval.metrics.ingestion import audit_corpus
+from rageval.metrics.numeric import load_entity_lexicon
 from rageval.report import render_markdown_report, write_reports
 from rageval.runner import BenchmarkRunner
 
@@ -77,6 +85,22 @@ def _apply_tier_to_judge_specs(
     return spec_a, spec_b
 
 
+def _build_entailment_backend(
+    backend_choice: str,
+    judge: JudgeClient | DualJudgeConsensus | None,
+) -> EntailmentBackend:
+    if backend_choice == "lexical":
+        return LexicalOverlapProxyBackend()
+    if backend_choice == "nli":
+        return NLIEntailmentBackend()
+    if backend_choice == "judge":
+        if judge is None:
+            raise ValueError("--entailment-backend judge requires a configured judge (--judge-a or judge tier).")
+        primary = judge.judge_a if isinstance(judge, DualJudgeConsensus) else judge
+        return JudgeEntailmentBackend(primary)
+    raise ValueError(f"Unknown entailment backend {backend_choice!r}. Choose from: lexical, nli, judge.")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
     dataset_path = Path(args.dataset or cfg["dataset"])
@@ -104,17 +128,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     judge_a = _build_judge_from_spec(judge_spec_a)
     judge_b = _build_judge_from_spec(judge_spec_b)
-    judge: JudgeClient | DualJudgeConsensus | None
-    if judge_a and judge_b:
-        judge = DualJudgeConsensus(judge_a, judge_b)
-    else:
-        judge = judge_a
+    judge: JudgeClient | DualJudgeConsensus | None = (
+        DualJudgeConsensus(judge_a, judge_b) if judge_a and judge_b else judge_a
+    )
+
+    entailment_choice = args.entailment_backend or cfg.get("entailment_backend", "lexical")
+    entailment_backend = _build_entailment_backend(entailment_choice, judge)
+
+    lexicon_path = args.entity_lexicon or cfg.get("entity_lexicon")
+    entity_lexicon = load_entity_lexicon(lexicon_path) if lexicon_path else None
 
     adapters = [build_adapter(spec) for spec in cfg.get("pipelines", [])]
     runner = BenchmarkRunner(
         output_root=output_root,
         judge=judge,
+        entailment_backend=entailment_backend,
+        entity_lexicon=entity_lexicon,
         reference_free=bool(args.reference_free or cfg.get("reference_free", False)),
+        allow_mock=bool(args.allow_mock),
     )
     result = runner.run(
         adapters=adapters,
@@ -124,6 +155,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         dataset_sha256=sha256,
         ingest_corpus=not args.skip_ingest,
         resume=not args.no_resume,
+        force_resume=bool(args.force_resume),
     )
     paths = write_reports(result, output_root / result.run_id)
     print(render_markdown_report(result))
@@ -170,7 +202,7 @@ def _cmd_profiles(_: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rageval",
-        description="rag-eval-auditor: Offline local-GPU-first, academically defensible RAG benchmarking CLI.",
+        description="rag-pipeline-benchmark: Offline local-GPU-first RAG evaluation & auditing CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -181,6 +213,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Offline local tier (auto | tier_0_cpu_deterministic | tier_1_local_8gb | tier_2_local_16gb_24gb | tier_3_local_48gb_plus) or optional cloud profile.",
     )
+    p_run.add_argument(
+        "--entailment-backend",
+        choices=["lexical", "nli", "judge"],
+        default=None,
+        help="Entailment backend for citation attribution (default: lexical).",
+    )
+    p_run.add_argument(
+        "--entity-lexicon",
+        default=None,
+        help="Optional YAML file defining domain entity groups for Layer C numeric binding.",
+    )
     p_run.add_argument("--dataset", default=None, help="Override dataset JSONL path.")
     p_run.add_argument("--corpus", default=None, help="Override corpus directory path.")
     p_run.add_argument("--output-dir", default=None, help="Override runs output directory.")
@@ -188,19 +231,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--judge-a", default=None, help="Override primary judge model tag.")
     p_run.add_argument("--judge-b", default=None, help="Enable dual-judge consensus with a second model tag.")
     p_run.add_argument("--reference-free", action="store_true", help="Run without reference answers.")
+    p_run.add_argument("--allow-mock", action="store_true", help="Explicitly permit mock adapters/judges (stamps MOCK watermark on reports).")
     p_run.add_argument("--skip-ingest", action="store_true", help="Skip adapter.ingest(corpus_dir).")
     p_run.add_argument("--no-resume", action="store_true", help="Do not resume from existing JSONL checkpoints.")
+    p_run.add_argument("--force-resume", action="store_true", help="Allow resuming even if run_manifest.json differs.")
     p_run.add_argument("--no-strict-hash", action="store_true", help="Skip SHA-256 dataset verification.")
     p_run.set_defaults(func=_cmd_run)
 
     p_hw = sub.add_parser("hardware", help="Detect local GPU/VRAM/Apple Silicon and recommend an offline tier.")
     p_hw.set_defaults(func=_cmd_hardware)
 
-    p_audit = sub.add_parser("audit-corpus", help="Run Layer E Corpus Ingestion Coverage Gate.")
+    p_audit = sub.add_parser("audit-corpus", help="Run Layer E Independent Corpus Ingestion Audit.")
     p_audit.add_argument("--corpus", required=True, help="Path to corpus folder.")
     p_audit.set_defaults(func=_cmd_audit_corpus)
 
-    p_gen = sub.add_parser("generate-dataset", help="Generate frozen synthetic multi-hop QA JSONL.")
+    p_gen = sub.add_parser("generate-dataset", help="Generate frozen synthetic QA JSONL.")
     p_gen.add_argument("--corpus", required=True, help="Path to corpus folder.")
     p_gen.add_argument("--output", required=True, help="Output JSONL path.")
     p_gen.add_argument("--max-cases", type=int, default=10, help="Maximum synthetic cases.")
@@ -215,7 +260,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

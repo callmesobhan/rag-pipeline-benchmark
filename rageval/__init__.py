@@ -14,7 +14,6 @@ from rageval.schemas import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
     "ADAPTER_PROTOCOL_VERSION",
     "CounterEvidenceExpectation",
     "EvalCase",
@@ -23,4 +22,5 @@ __all__ = [
     "PageDiagnostic",
     "RAGResponse",
     "RetrievedChunk",
+    "__version__",
 ]

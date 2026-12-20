@@ -32,7 +32,7 @@ def spearman_rho(xs: list[float], ys: list[float]) -> float | None:
     ry = _rank_values(ys)
     mx = sum(rx) / len(rx)
     my = sum(ry) / len(ry)
-    cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry, strict=False))
     vx = sum((a - mx) ** 2 for a in rx)
     vy = sum((b - my) ** 2 for b in ry)
     denom = math.sqrt(vx * vy)
@@ -47,7 +47,7 @@ def cohens_kappa(labels_a: list[int], labels_b: list[int]) -> float | None:
         return None
     n = len(labels_a)
     categories = sorted(set(labels_a) | set(labels_b))
-    po = sum(1 for a, b in zip(labels_a, labels_b) if a == b) / n
+    po = sum(1 for a, b in zip(labels_a, labels_b, strict=False) if a == b) / n
     pe = sum(
         (labels_a.count(cat) / n) * (labels_b.count(cat) / n)
         for cat in categories
@@ -62,17 +62,22 @@ class ConsensusReport:
     judge_a_model: str
     judge_b_model: str
     paired_count: int
+    single_judge_dropped_count: int
     cohens_kappa: float | None
     spearman_rho: float | None
-    judge_a_parse_success_rate: float
-    judge_b_parse_success_rate: float
+    judge_a_parse_success_rate: float | None
+    judge_b_parse_success_rate: float | None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class DualJudgeConsensus:
-    """Runs two independent cross-family judges and aggregates scores + agreement telemetry."""
+    """Runs two independent cross-family judges and aggregates scores + agreement telemetry.
+
+    P1-3: Never silently mixes single-judge fallback scores into dual-judge means; if either
+    judge fails to parse, returns `None` and increments `single_judge_dropped_count`.
+    """
 
     def __init__(
         self,
@@ -86,6 +91,7 @@ class DualJudgeConsensus:
         self.pass_threshold = pass_threshold
         self._scores_a: list[float] = []
         self._scores_b: list[float] = []
+        self._single_dropped: int = 0
 
     @property
     def models(self) -> list[str]:
@@ -109,10 +115,8 @@ class DualJudgeConsensus:
             self._scores_a.append(val_a)
             self._scores_b.append(val_b)
             return round((val_a + val_b) / 2.0, 4), resp_a, resp_b
-        if val_a is not None:
-            return round(val_a, 4), resp_a, resp_b
-        if val_b is not None:
-            return round(val_b, 4), resp_a, resp_b
+        if val_a is not None or val_b is not None:
+            self._single_dropped += 1
         return None, resp_a, resp_b
 
     def agreement_report(self) -> ConsensusReport:
@@ -122,6 +126,7 @@ class DualJudgeConsensus:
             judge_a_model=self.judge_a.model,
             judge_b_model=self.judge_b.model,
             paired_count=len(self._scores_a),
+            single_judge_dropped_count=self._single_dropped,
             cohens_kappa=cohens_kappa(labels_a, labels_b),
             spearman_rho=spearman_rho(self._scores_a, self._scores_b),
             judge_a_parse_success_rate=self.judge_a.telemetry.judge_parse_success_rate,

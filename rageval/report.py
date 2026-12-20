@@ -1,4 +1,10 @@
-"""Structured JSON, Markdown leaderboard, and side-by-side HTML comparison report generator."""
+"""Structured JSON, Markdown leaderboard, and standalone HTML comparison report generator.
+
+Enforces:
+- P0-1: Prominent `MOCK — NOT A MEASUREMENT` watermark whenever `result.contains_mock` is True.
+- P0-6: Displays `value (n/N)` denominator counts in every leaderboard cell and asymmetric missingness.
+- P1-4 & P2-1: Displays Holm-Bonferroni adjusted p-values, paired Cohen's d_z, and low-power warnings.
+"""
 
 from __future__ import annotations
 
@@ -12,25 +18,28 @@ LEADERBOARD_METRICS = [
     ("recall_at_5", "Recall@5"),
     ("mrr_at_5", "MRR@5"),
     ("ndcg_at_5", "nDCG@5"),
-    ("context_precision", "Ctx Prec"),
-    ("context_recall", "Ctx Rec"),
     ("effective_recall", "Eff Rec"),
-    ("faithfulness", "Faithful"),
-    ("answer_relevancy", "Relevancy"),
-    ("answer_correctness", "Correct"),
+    ("gold_fact_recall", "Fact Rec"),
+    ("critical_numeric_error_rate", "Crit Num Err"),
     ("numeric_fidelity_rate", "Num Fid"),
     ("hard_numeric_contradiction_count", "Num Contr"),
     ("citation_precision", "Cit Prec"),
-    ("targeted_entailment_rate", "Cit Rec"),
+    ("citation_recall", "Cit Rec"),
     ("citation_f1", "Cit F1"),
     ("uncited_factual_claim_rate", "Uncited"),
-    ("retriever_claim_recall", "Claim Rec"),
-    ("generator_hallucination_rate", "Halluc"),
+    ("holistic_faithfulness", "Faithful (Judge)"),
+    ("holistic_answer_relevancy", "Relevancy (Judge)"),
+    ("holistic_answer_correctness", "Correct (Judge)"),
+    ("lexical_claim_recall", "Claim Rec (Proxy)"),
+    ("lexical_hallucination_rate", "Halluc (Proxy)"),
     ("negative_rejection_score", "Neg Rej"),
+    ("counterfactual_robustness_score", "CF Robust"),
     ("counter_evidence_f1", "CE F1"),
     ("false_positive_elimination_rate", "FP Elim"),
     ("style_compliance_score", "Style"),
 ]
+
+MOCK_WATERMARK = "MOCK — NOT A MEASUREMENT"
 
 
 def _fmt(val: float | None) -> str:
@@ -39,71 +48,107 @@ def _fmt(val: float | None) -> str:
     return f"{val:.3f}"
 
 
+def _fmt_cell(val: float | None, count: int, total: int) -> str:
+    if val is None:
+        return f"— (0/{total})"
+    return f"{val:.3f} ({count}/{total})"
+
+
 def render_markdown_report(result: BenchmarkResult) -> str:
     """Render a comprehensive Markdown leaderboard & A/B statistical comparison report."""
+    title_suffix = f" [{MOCK_WATERMARK}]" if result.contains_mock else ""
     lines: list[str] = [
-        f"# RAG Eval Auditor Report — `{result.run_id}`",
-        "",
-        f"- **Generated (UTC):** `{result.created_at_utc}`",
-        f"- **Dataset SHA-256:** `{result.dataset_sha256 or 'unverified'}`",
-        f"- **Reference-Free Mode:** `{result.reference_free}`",
+        f"# rag-pipeline-benchmark Report — `{result.run_id}`{title_suffix}",
         "",
     ]
 
-    # Layer E: Corpus Ingestion Coverage Gate
-    if result.corpus_audit is not None:
-        ca = result.corpus_audit
+    if result.contains_mock:
         lines.extend(
             [
-                "## Layer E — Corpus Ingestion Coverage Gate",
-                "",
-                f"- **Corpus:** `{ca.corpus_dir}` ({ca.total_files} files, {ca.total_pages} pages)",
-                f"- **Ingestion Coverage:** `{ca.ingestion_coverage_pct * 100:.1f}%` "
-                f"(healthy={ca.healthy_pages}, empty/scanned={ca.empty_or_scanned_pages}, "
-                f"garbled={ca.garbled_encoding_pages}, low_density={ca.low_density_pages})",
+                f"> **WARNING: {MOCK_WATERMARK}** — This run used one or more mock adapters or mock judges. "
+                "Do NOT treat these numbers as real benchmark measurements.",
                 "",
             ]
         )
 
-    # Leaderboard
-    lines.extend(["## 6-Layer Pipeline Leaderboard", ""])
-    headers = ["Pipeline", "Cov%", "p50 ms", "p95 ms"] + [label for _, label in LEADERBOARD_METRICS]
+    lines.extend(
+        [
+            f"- **Generated (UTC):** `{result.created_at_utc}`",
+            f"- **Dataset SHA-256:** `{result.dataset_sha256 or 'unverified'}`",
+            f"- **Reference-Free Mode:** `{result.reference_free}`",
+            f"- **Entailment Backend:** `{result.manifest.get('entailment_backend', 'lexical_overlap_proxy')}`",
+            f"- **Contains Mock Components:** `{result.contains_mock}`",
+            "",
+        ]
+    )
+
+    if result.corpus_audit is not None:
+        ca = result.corpus_audit
+        lines.extend(
+            [
+                "## Layer E — Independent Corpus Ingestion Audit",
+                "",
+                f"- **Corpus:** `{ca.corpus_dir}` ({ca.total_files} files, {ca.total_pages} pages)",
+                f"- **Independent Corpus Coverage:** `{ca.ingestion_coverage_pct * 100:.1f}%` "
+                f"(healthy={ca.healthy_pages}, empty/scanned={ca.empty_or_scanned_pages}, "
+                f"garbled={ca.garbled_encoding_pages}, low_density={ca.low_density_pages}, "
+                f"extraction_unavailable={ca.extraction_unavailable_pages})",
+                "",
+            ]
+        )
+
+    table_tag = f" ({MOCK_WATERMARK})" if result.contains_mock else ""
+    lines.extend([f"## 6-Layer Pipeline Leaderboard{table_tag}", ""])
+    headers = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [label for _, label in LEADERBOARD_METRICS]
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
 
     for name, summary in result.pipeline_summaries.items():
         row = [
             f"`{name}`",
+            f"{summary.error_rate * 100:.1f}%",
             f"{summary.ingestion_coverage_pct * 100:.1f}%",
             _fmt(summary.latency.get("p50_ms")),
             _fmt(summary.latency.get("p95_ms")),
         ]
         for key, _ in LEADERBOARD_METRICS:
-            row.append(_fmt(summary.mean_metrics.get(key)))
+            row.append(
+                _fmt_cell(
+                    summary.mean_metrics.get(key),
+                    summary.metric_counts.get(key, 0),
+                    summary.num_cases,
+                )
+            )
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
 
-    # Statistical A/B Comparison
     if result.pairwise_comparisons:
         lines.extend(
             [
-                "## Statistical A/B Comparison (Paired Bootstrap 95% CI & Significance)",
+                f"## Statistical A/B Comparison (Paired Bootstrap 95% CI & Holm–Bonferroni){table_tag}",
                 "",
-                "| Metric | Pipeline A | Pipeline B | n | Mean A | Mean B | Diff (B-A) | 95% CI | Perm p | Wilcoxon p | Sig (p<0.05) |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Metric | Pipeline A | Pipeline B | n (asym miss) | Errs (A/B) | Mean A | Mean B | Diff (B-A) | d_z | 95% CI | Perm p | Holm p | Wilcoxon p | Power / Sig |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for comp in result.pairwise_comparisons:
             ci_str = f"[{comp.ci95_low:+.3f}, {comp.ci95_high:+.3f}]"
-            sig_str = "YES" if comp.significant_at_05 else "no"
+            if comp.underpowered_at_05:
+                sig_str = f"UNDERPOWERED (min p={comp.min_attainable_p:.4f})"
+            elif comp.significant_at_05:
+                sig_str = "YES (Holm<0.05)"
+            else:
+                sig_str = "no"
             lines.append(
-                f"| `{comp.metric}` | `{comp.pipeline_a}` | `{comp.pipeline_b}` | {comp.n_paired} | "
-                f"{comp.mean_a:.3f} | {comp.mean_b:.3f} | {comp.mean_diff_b_minus_a:+.3f} | {ci_str} | "
-                f"{comp.permutation_p_value:.4f} | {_fmt(comp.wilcoxon_p_value)} | {sig_str} |"
+                f"| `{comp.metric}` | `{comp.pipeline_a}` | `{comp.pipeline_b}` | "
+                f"{comp.n_paired}/{comp.n_shared_cases} ({comp.asymmetric_missing_count}) | "
+                f"{comp.n_errors_a}/{comp.n_errors_b} | "
+                f"{comp.mean_a:.3f} | {comp.mean_b:.3f} | {comp.mean_diff_b_minus_a:+.3f} | "
+                f"{_fmt(comp.cohens_dz)} | {ci_str} | {comp.permutation_p_value:.4f} | "
+                f"{_fmt(comp.holm_adjusted_p_value)} | {_fmt(comp.wilcoxon_p_value)} | {sig_str} |"
             )
         lines.append("")
 
-    # Judge Telemetry & Guard Warnings
     lines.extend(["## Judge Telemetry & Guard Warnings", ""])
     lines.append("```json")
     lines.append(json.dumps(result.judge_telemetry, indent=2))
@@ -126,34 +171,56 @@ def render_markdown_report(result: BenchmarkResult) -> str:
 
 def render_html_report(result: BenchmarkResult) -> str:
     """Render a standalone, dependency-free HTML side-by-side comparison report."""
+    title_prefix = f"[{MOCK_WATERMARK}] " if result.contains_mock else ""
+    mock_banner = (
+        f'<div class="mock-banner">{html.escape(MOCK_WATERMARK)} — '
+        "This run includes mock adapters or mock judges; scores are NOT real measurements.</div>"
+        if result.contains_mock
+        else ""
+    )
+
     rows_html: list[str] = []
     for name, summary in result.pipeline_summaries.items():
         cells = [
             f"<td><strong>{html.escape(name)}</strong></td>",
+            f"<td>{summary.error_rate * 100:.1f}%</td>",
             f"<td>{summary.ingestion_coverage_pct * 100:.1f}%</td>",
             f"<td>{html.escape(_fmt(summary.latency.get('p50_ms')))}</td>",
             f"<td>{html.escape(_fmt(summary.latency.get('p95_ms')))}</td>",
         ]
         for key, _ in LEADERBOARD_METRICS:
-            cells.append(f"<td>{html.escape(_fmt(summary.mean_metrics.get(key)))}</td>")
+            cell_txt = _fmt_cell(
+                summary.mean_metrics.get(key),
+                summary.metric_counts.get(key, 0),
+                summary.num_cases,
+            )
+            cells.append(f"<td>{html.escape(cell_txt)}</td>")
         rows_html.append("<tr>" + "".join(cells) + "</tr>")
 
-    header_cells = ["Pipeline", "Cov%", "p50 ms", "p95 ms"] + [lbl for _, lbl in LEADERBOARD_METRICS]
+    header_cells = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [lbl for _, lbl in LEADERBOARD_METRICS]
     thead = "".join(f"<th>{html.escape(h)}</th>" for h in header_cells)
 
     comp_rows: list[str] = []
     for comp in result.pairwise_comparisons:
-        badge = "<span class='sig'>YES</span>" if comp.significant_at_05 else "no"
+        if comp.underpowered_at_05:
+            badge = f"<span class='warn'>UNDERPOWERED (min p={comp.min_attainable_p:.4f})</span>"
+        elif comp.significant_at_05:
+            badge = "<span class='sig'>YES</span>"
+        else:
+            badge = "no"
         comp_rows.append(
             "<tr>"
             f"<td><code>{html.escape(comp.metric)}</code></td>"
             f"<td>{html.escape(comp.pipeline_a)}</td>"
             f"<td>{html.escape(comp.pipeline_b)}</td>"
+            f"<td>{comp.n_paired}/{comp.n_shared_cases} ({comp.asymmetric_missing_count})</td>"
             f"<td>{comp.mean_a:.3f}</td>"
             f"<td>{comp.mean_b:.3f}</td>"
             f"<td>{comp.mean_diff_b_minus_a:+.3f}</td>"
+            f"<td>{html.escape(_fmt(comp.cohens_dz))}</td>"
             f"<td>[{comp.ci95_low:+.3f}, {comp.ci95_high:+.3f}]</td>"
             f"<td>{comp.permutation_p_value:.4f}</td>"
+            f"<td>{html.escape(_fmt(comp.holm_adjusted_p_value))}</td>"
             f"<td>{html.escape(_fmt(comp.wilcoxon_p_value))}</td>"
             f"<td>{badge}</td>"
             "</tr>"
@@ -164,8 +231,8 @@ def render_html_report(result: BenchmarkResult) -> str:
         comp_section = (
             "<h2>Statistical A/B Comparison</h2>"
             "<table><thead><tr>"
-            "<th>Metric</th><th>Pipeline A</th><th>Pipeline B</th><th>Mean A</th><th>Mean B</th>"
-            "<th>Diff (B-A)</th><th>95% Bootstrap CI</th><th>Perm p</th><th>Wilcoxon p</th><th>Sig</th>"
+            "<th>Metric</th><th>Pipeline A</th><th>Pipeline B</th><th>n (asym)</th><th>Mean A</th><th>Mean B</th>"
+            "<th>Diff (B-A)</th><th>d_z</th><th>95% Bootstrap CI</th><th>Perm p</th><th>Holm p</th><th>Wilcoxon p</th><th>Power / Sig</th>"
             "</tr></thead><tbody>"
             + "".join(comp_rows)
             + "</tbody></table>"
@@ -175,24 +242,28 @@ def render_html_report(result: BenchmarkResult) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>RAG Eval Auditor — {html.escape(result.run_id)}</title>
+<title>{html.escape(title_prefix)}rag-pipeline-benchmark — {html.escape(result.run_id)}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px; color: #1f2937; background: #f9fafb; }}
   h1, h2 {{ color: #111827; }}
+  .mock-banner {{ background: #fef2f2; border: 2px solid #dc2626; color: #991b1b; padding: 12px 16px; border-radius: 6px; font-weight: 700; margin-bottom: 16px; }}
   table {{ border-collapse: collapse; width: 100%; background: #fff; margin: 16px 0; font-size: 13px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }}
   th, td {{ border: 1px solid #e5e7eb; padding: 8px 10px; text-align: right; }}
   th:first-child, td:first-child {{ text-align: left; }}
   th {{ background: #f3f4f6; font-weight: 600; }}
   .sig {{ background: #dcfce7; color: #166534; padding: 2px 6px; border-radius: 4px; font-weight: 600; }}
+  .warn {{ background: #fef3c7; color: #92400e; padding: 2px 6px; border-radius: 4px; font-weight: 600; }}
   .meta {{ font-size: 13px; color: #4b5563; margin-bottom: 16px; }}
 </style>
 </head>
 <body>
-  <h1>RAG Eval Auditor Report — {html.escape(result.run_id)}</h1>
+  {mock_banner}
+  <h1>{html.escape(title_prefix)}rag-pipeline-benchmark Report — {html.escape(result.run_id)}</h1>
   <div class="meta">
     UTC: <code>{html.escape(result.created_at_utc)}</code> |
     Dataset SHA-256: <code>{html.escape(result.dataset_sha256 or "unverified")}</code> |
-    Reference-Free: <code>{result.reference_free}</code>
+    Reference-Free: <code>{result.reference_free}</code> |
+    Contains Mock: <code>{result.contains_mock}</code>
   </div>
   <h2>6-Layer Pipeline Leaderboard</h2>
   <table>

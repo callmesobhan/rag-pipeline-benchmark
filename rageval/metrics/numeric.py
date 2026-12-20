@@ -1,7 +1,13 @@
-"""Layer C — Deterministic Numeric, Unit, & Equation Verifier.
+"""Layer C — Deterministic Entity-Bound Numeric, Unit, Range, & Gold-Fact Verifier (B2 & B3).
 
-Catches 1-digit errors (e.g., 46 Gy vs 45 Gy) and 10x/100x unit slips (e.g., 450 cGy vs 45 Gy)
-that semantic-similarity or LLM-only RAGAS faithfulness frequently misses.
+Heuristic disclosure:
+- Entity binding uses a configurable domain lexicon (`_ENTITY_CANONICAL_GROUPS` or `entity_lexicon` /
+  `configs/entity_lexicon.yaml`) scoped to the enclosing clause.
+- Unknown entities (missing from the lexicon) are NEVER marked supported; they are classified as
+  `unverified` (`numeric_unverified_count`).
+- `numeric_fidelity_rate = supported / (supported + contradicted)`.
+- `evaluate_gold_facts` enforces positive entity matching, comparator compatibility (`=`, `<`/`<=`,
+  `>`/`>=`), and excludes answer numbers unrelated to any gold fact from precision.
 """
 
 from __future__ import annotations
@@ -9,13 +15,15 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
-from rageval.schemas import RetrievedChunk
+from rageval.schemas import GoldFact, RetrievedChunk
 
 # Unit -> (dimension, canonical_unit, multiplier_to_canonical)
 UNIT_CONVERSIONS: dict[str, tuple[str, str, float]] = {
-    # Absorbed dose
+    # Absorbed dose & biologically weighted dose (separate dimensions)
+    "gy(rbe)": ("dose_rbe", "Gy(RBE)", 1.0),
     "gy": ("dose", "Gy", 1.0),
     "cgy": ("dose", "Gy", 0.01),
     "mgy": ("dose", "Gy", 0.001),
@@ -39,47 +47,76 @@ UNIT_CONVERSIONS: dict[str, tuple[str, str, float]] = {
     "mci": ("activity", "GBq", 0.037),
     # Mass
     "kg": ("mass", "g", 1000.0),
-    "g": ("mass", "g", 1.0),
     "mg": ("mass", "g", 0.001),
     "mcg": ("mass", "g", 1e-6),
     "ug": ("mass", "g", 1e-6),
     "μg": ("mass", "g", 1e-6),
+    "grams": ("mass", "g", 1.0),
+    "gram": ("mass", "g", 1.0),
     # Flow / Renal clearance
-    "ml/min": ("flow", "mL/min", 1.0),
     "ml/min/1.73m2": ("flow", "mL/min", 1.0),
+    "ml/min": ("flow", "mL/min", 1.0),
+    # Pressure
+    "mmhg": ("pressure", "mmHg", 1.0),
     # Volume
-    "l": ("volume", "mL", 1000.0),
+    "cc": ("volume", "mL", 1.0),
     "ml": ("volume", "mL", 1.0),
+    "liters": ("volume", "mL", 1000.0),
+    "liter": ("volume", "mL", 1000.0),
     # Length
-    "m": ("length", "mm", 1000.0),
     "cm": ("length", "mm", 10.0),
     "mm": ("length", "mm", 1.0),
+    "meters": ("length", "mm", 1000.0),
+    "meter": ("length", "mm", 1000.0),
     # Time
+    "years": ("time", "h", 8760.0),
+    "year": ("time", "h", 8760.0),
+    "yrs": ("time", "h", 8760.0),
+    "yr": ("time", "h", 8760.0),
+    "months": ("time", "h", 730.0),
+    "month": ("time", "h", 730.0),
+    "weeks": ("time", "h", 168.0),
+    "week": ("time", "h", 168.0),
+    "wks": ("time", "h", 168.0),
     "days": ("time", "h", 24.0),
     "day": ("time", "h", 24.0),
-    "d": ("time", "h", 24.0),
     "hours": ("time", "h", 1.0),
     "hour": ("time", "h", 1.0),
     "hrs": ("time", "h", 1.0),
     "hr": ("time", "h", 1.0),
-    "h": ("time", "h", 1.0),
-    "min": ("time", "h", 1.0 / 60.0),
     "minutes": ("time", "h", 1.0 / 60.0),
+    "min": ("time", "h", 1.0 / 60.0),
     # Ratio / Percentage
     "%": ("ratio", "ratio", 0.01),
-    # Temperature
-    "k": ("temperature", "K", 1.0),
     # Energy
     "mev": ("energy", "MeV", 1.0),
     "kev": ("energy", "MeV", 0.001),
+    # Counts
+    "patients": ("count", "patients", 1.0),
+    "patient": ("count", "patients", 1.0),
+    "fractions": ("fractions", "fractions", 1.0),
+    "fraction": ("fractions", "fractions", 1.0),
+    "cycles": ("cycles", "cycles", 1.0),
+    "cycle": ("cycles", "cycles", 1.0),
 }
 
-# Longer unit strings must come first in regex alternation; allow flexible whitespace in multi-word units
 _SORTED_UNITS = sorted(UNIT_CONVERSIONS.keys(), key=len, reverse=True)
 _UNIT_ALT = "|".join(re.escape(u).replace(r"\ ", r"\s+") for u in _SORTED_UNITS)
 
+RANGE_QUANTITY_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])"
+    rf"(?P<low>\d+(?:,\d{{3}})*(?:\.\d+)?)"
+    rf"\s*(?:-|–|—|to)\s*"
+    rf"(?P<high>\d+(?:,\d{{3}})*(?:\.\d+)?)"
+    rf"\s*"
+    rf"(?P<unit>{_UNIT_ALT})"
+    rf"(?![A-Za-z0-9_/])",
+    re.IGNORECASE,
+)
+
 QUANTITY_RE = re.compile(
     rf"(?<![A-Za-z0-9_])"
+    rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
     rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
     rf"\s*"
     rf"(?P<unit>{_UNIT_ALT})"
@@ -87,9 +124,26 @@ QUANTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Also capture unitless decimals in ratio contexts (e.g., "ratio 0.25", "α/β = 3.0")
+CLINICAL_STAT_RE = re.compile(
+    r"\b(?P<label>p(?:-value)?|HR|OR|RR|IRR|SMD|MD|n)\s*(?P<comp>=|<=|>=|<|>|≤|≥|:)?\s*"
+    r"(?P<value>\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+
 RATIO_DECIMAL_RE = re.compile(
     r"\b(?:ratio|fraction|threshold|probability|alpha/beta|α/β)\s*(?:=|of|is)?\s*(?P<value>0\.\d+)\b",
+    re.IGNORECASE,
+)
+
+# Prose comparator prefix immediately preceding a numeric match
+_PROSE_LT_RE = re.compile(r"\b(?:below|under|less\s+than|fewer\s+than)\s*$", re.IGNORECASE)
+_PROSE_LE_RE = re.compile(r"\b(?:at\s+most|no\s+more\s+than|up\s+to|maximum\s+of)\s*$", re.IGNORECASE)
+_PROSE_GT_RE = re.compile(r"\b(?:above|over|greater\s+than|more\s+than|exceeding)\s*$", re.IGNORECASE)
+_PROSE_GE_RE = re.compile(r"\b(?:at\s+least|minimum\s+of)\s*$", re.IGNORECASE)
+
+# Clause splitters within a sentence (B2.2)
+_CLAUSE_BOUNDARY_RE = re.compile(
+    r"[.;,\n]+|\b(?:while|whereas)\b|\band\s+(?=(?:the\s+)?[a-z]{3,})",
     re.IGNORECASE,
 )
 
@@ -98,7 +152,47 @@ _STOPWORDS = {
     "have", "has", "had", "not", "but", "can", "may", "should", "must", "than",
     "per", "total", "mean", "max", "min", "dose", "limit", "value", "about",
     "approximately", "around", "equal", "less", "more", "over", "under",
+    "constraint", "conventional", "fractionation", "standard", "delivered",
+    "resulting", "yields", "below", "above", "remains", "remain", "keep",
+    "keeping", "risk", "using", "used", "reported", "colleague", "claim",
+    "claims", "actual", "true", "incorrect", "false", "guideline", "guidelines",
 }
+
+# B2.1: Heuristic organ/entity lexicon (interventions like spacer/hydrogel are NOT organs)
+_ENTITY_CANONICAL_GROUPS: dict[str, set[str]] = {
+    "spinal_cord": {"spinal", "cord", "myelopathy", "cns"},
+    "kidney": {"kidney", "kidneys", "renal", "nephropathy", "nephrotoxicity", "mkd", "egfr"},
+    "rectum": {"rectal", "rectum", "bowel"},
+    "bladder": {"bladder", "vesical"},
+    "urethra": {"urethra", "urethral"},
+    "penile_bulb": {"penile", "bulb"},
+    "femoral_head": {"femoral", "femur"},
+    "prostate": {"prostate", "prostatic"},
+    "seminal_vesicles": {"seminal", "vesicle", "vesicles"},
+    "liver": {"liver", "hepatic"},
+    "lung": {"lung", "pulmonary", "nsclc", "pneumonitis"},
+    "brainstem": {"brainstem", "chiasm", "optic"},
+    "lu177": {"lutetium", "177lu", "lu-177", "psma", "psma-617"},
+    "fractionation": {"fractionation", "fraction", "fractions", "fx", "bed", "bed10", "sbrt"},
+}
+
+_COMPATIBLE_DOSE_DIMS = {"dose", "dose_per_fx"}
+
+_REFUTATION_RE = re.compile(
+    r"\b(?:incorrect|false|wrong|inaccurate|untrue|erroneous|misleading|"
+    r"refute[ds]?|contradict[s]?|not\s+(?:the\s+)?(?:limit|constraint|correct|true|supported)|"
+    r"instead\s+of|rather\s+than|does\s+not\s+support|discrepancy)\b",
+    re.IGNORECASE,
+)
+
+
+def load_entity_lexicon(path: Path | str) -> dict[str, set[str]]:
+    """Load an optional heuristic entity lexicon YAML file (`entities: {group: [terms...]}`)."""
+    import yaml
+
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    raw = data.get("entities", data)
+    return {str(k).lower(): {str(t).lower() for t in v} for k, v in raw.items() if isinstance(v, list)}
 
 
 @dataclass
@@ -112,6 +206,9 @@ class NumericQuantity:
     dimension: str
     entity_context: str
     raw_text: str
+    comparator: str = "="
+    range_high: float | None = None
+    canonical_range_high: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -119,14 +216,19 @@ class NumericQuantity:
 
 @dataclass
 class NumericAuditResult:
-    """Result of deterministic numeric, unit, and equation verification."""
+    """Result of deterministic entity-bound numeric, unit, and gold-fact verification."""
 
     numeric_fidelity_rate: float | None
     hard_numeric_contradiction_count: int
     total_answer_quantities: int
     supported_quantities: int
+    numeric_unverified_count: int = 0
     contradictions: list[dict[str, Any]] = field(default_factory=list)
     unsupported: list[dict[str, Any]] = field(default_factory=list)
+    gold_fact_recall: float | None = None
+    gold_fact_precision: float | None = None
+    critical_numeric_error_rate: float | None = None
+    gold_fact_unrelated_answer_numbers: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -135,36 +237,148 @@ class NumericAuditResult:
 def normalize_quantity(value: float, unit: str) -> tuple[float, str, str]:
     """Normalize `(value, unit)` into `(canonical_value, canonical_unit, dimension)`."""
     key = re.sub(r"\s+", " ", unit.strip().lower())
+    if key == "g":
+        return (value, "g", "mass")
+    if key == "h":
+        return (value, "h", "time")
+    if key == "d":
+        return (value * 24.0, "h", "time")
+    if key == "l":
+        return (value * 1000.0, "mL", "volume")
+    if key == "m":
+        return (value * 1000.0, "mm", "length")
+    if key == "k":
+        return (value, "K", "temperature")
     if key not in UNIT_CONVERSIONS:
         return (value, unit.strip(), "unknown")
     dimension, canonical_unit, factor = UNIT_CONVERSIONS[key]
     return (value * factor, canonical_unit, dimension)
 
 
-def _extract_entity_context(text: str, start: int, end: int, window: int = 48) -> str:
-    lo = max(0, start - window)
-    hi = min(len(text), end + window)
+def _extract_clause_context(text: str, start: int, end: int) -> str:
+    """Bind a number to the enclosing clause (B2.2); inherit same-sentence antecedent only if clause has no entity."""
+    lo = 0
+    hi = len(text)
+    for m in _CLAUSE_BOUNDARY_RE.finditer(text):
+        if m.end() <= start:
+            lo = m.end()
+        elif m.start() >= end:
+            hi = m.start()
+            break
     snippet = text[lo:hi].lower()
-    tokens = re.findall(r"[a-z][a-z0-9_-]{2,}", snippet)
-    filtered = [t for t in tokens if t not in _STOPWORDS and t not in UNIT_CONVERSIONS]
-    return " ".join(dict.fromkeys(filtered[:8]))
+    tokens = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", snippet)
+    filtered = [t for t in tokens if t not in _STOPWORDS and not t.isdigit()]
+    ctx = " ".join(dict.fromkeys(filtered[:12]))
+
+    # If the clause is anaphoric (e.g. "; the actual constraint is 45 Gy") with no lexicon entity,
+    # look back within the same sentence (before `lo`) for the subject entity.
+    if not _canonical_entities(ctx):
+        sent_lo = max(text.rfind(".", 0, start), text.rfind("\n", 0, start))
+        sent_lo = 0 if sent_lo < 0 else sent_lo + 1
+        if sent_lo < lo:
+            prior = text[sent_lo:lo].lower()
+            prior_ents = _canonical_entities(prior)
+            if prior_ents:
+                prior_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prior)
+                prior_filtered = [t for t in prior_toks if t not in _STOPWORDS and not t.isdigit()]
+                ctx = " ".join(dict.fromkeys((filtered + prior_filtered)[:12]))
+    return ctx
+
+
+def _detect_prose_comparator(text: str, start: int, explicit_comp: str | None) -> str:
+    if explicit_comp:
+        return explicit_comp.replace("≤", "<=").replace("≥", ">=")
+    prefix = text[max(0, start - 24):start]
+    if _PROSE_LE_RE.search(prefix):
+        return "<="
+    if _PROSE_LT_RE.search(prefix):
+        return "<"
+    if _PROSE_GE_RE.search(prefix):
+        return ">="
+    if _PROSE_GT_RE.search(prefix):
+        return ">"
+    return "="
+
+
+def _canonical_entities(ctx: str, lexicon: dict[str, set[str]] | None = None) -> set[str]:
+    groups_map = lexicon if lexicon is not None else _ENTITY_CANONICAL_GROUPS
+    toks = set(re.findall(r"[a-z0-9][a-z0-9_-]{1,}", ctx.lower()))
+    groups: set[str] = set()
+    for group_name, synonyms in groups_map.items():
+        if toks & synonyms or group_name in toks:
+            groups.add(group_name)
+    return groups
+
+
+def _positive_entity_match(
+    ctx_a: str,
+    ctx_b: str,
+    lexicon: dict[str, set[str]] | None = None,
+) -> bool:
+    """B2.3: Require BOTH contexts to have lexicon entities AND intersect."""
+    ea = _canonical_entities(ctx_a, lexicon)
+    eb = _canonical_entities(ctx_b, lexicon)
+    return bool(ea and eb and (ea & eb))
+
+
+def _comparators_compatible(ans_comp: str, gold_comp: str) -> bool:
+    """B3.2: `=` matches only `=`; `<`/`<=` match `<`/`<=`; `>`/`>=` match `>`/`>=`."""
+    a = ans_comp.replace("≤", "<=").replace("≥", ">=").strip() or "="
+    g = gold_comp.replace("≤", "<=").replace("≥", ">=").strip() or "="
+    if g == "=":
+        return a == "="
+    if g in {"<", "<="}:
+        return a in {"<", "<="}
+    if g in {">", ">="}:
+        return a in {">", ">="}
+    return a == g
 
 
 def extract_quantities(text: str) -> list[NumericQuantity]:
-    """Extract all `(value, unit, entity_context)` tuples from text."""
+    """Extract all `(value, unit, clause_context, comparator)` tuples, ranges, and clinical stats."""
     if not text:
         return []
     found: list[NumericQuantity] = []
+    occupied_spans: list[tuple[int, int]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe) for os_, oe in occupied_spans)
+
+    for match in RANGE_QUANTITY_RE.finditer(text):
+        lo_val = float(match.group("low").replace(",", ""))
+        hi_val = float(match.group("high").replace(",", ""))
+        unit = match.group("unit")
+        c_lo, c_unit, dim = normalize_quantity(lo_val, unit)
+        c_hi, _, _ = normalize_quantity(hi_val, unit)
+        ctx = _extract_clause_context(text, match.start(), match.end())
+        occupied_spans.append((match.start(), match.end()))
+        found.append(
+            NumericQuantity(
+                value=lo_val,
+                unit=unit,
+                canonical_value=c_lo,
+                canonical_unit=c_unit,
+                dimension=dim,
+                entity_context=ctx,
+                raw_text=match.group(0),
+                range_high=hi_val,
+                canonical_range_high=c_hi,
+            )
+        )
+
     for match in QUANTITY_RE.finditer(text):
+        if _overlaps(match.start(), match.end()):
+            continue
         raw_val = match.group("value").replace(",", "")
         unit = match.group("unit")
-        # Avoid matching single-letter 'm', 'g', 'h', 'd', 'l', 'k' inside citations or labels like "p. 4"
+        comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
         try:
             val = float(raw_val)
         except ValueError:
             continue
         c_val, c_unit, dim = normalize_quantity(val, unit)
-        ctx = _extract_entity_context(text, match.start(), match.end())
+        ctx = _extract_clause_context(text, match.start(), match.end())
+        occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
                 value=val,
@@ -173,12 +387,40 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 canonical_unit=c_unit,
                 dimension=dim,
                 entity_context=ctx,
-                raw_text=match.group(0),
+                raw_text=match.group(0).strip(),
+                comparator=comp,
             )
         )
-    for match in RATIO_DECIMAL_RE.finditer(text):
+
+    for match in CLINICAL_STAT_RE.finditer(text):
+        if _overlaps(match.start(), match.end()):
+            continue
+        label = match.group("label").lower()
+        comp = (match.group("comp") or "=").replace(":", "=").replace("≤", "<=").replace("≥", ">=")
+        if label in {"n", "p"} and not match.group("comp"):
+            continue
         val = float(match.group("value"))
-        ctx = _extract_entity_context(text, match.start(), match.end())
+        dim = f"stat_{label.split('-')[0]}"
+        ctx = _extract_clause_context(text, match.start(), match.end())
+        occupied_spans.append((match.start(), match.end()))
+        found.append(
+            NumericQuantity(
+                value=val,
+                unit=label,
+                canonical_value=val,
+                canonical_unit=label,
+                dimension=dim,
+                entity_context=ctx,
+                raw_text=match.group(0).strip(),
+                comparator=comp,
+            )
+        )
+
+    for match in RATIO_DECIMAL_RE.finditer(text):
+        if _overlaps(match.start(), match.end()):
+            continue
+        val = float(match.group("value"))
+        ctx = _extract_clause_context(text, match.start(), match.end())
         found.append(
             NumericQuantity(
                 value=val,
@@ -190,25 +432,14 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 raw_text=match.group(0),
             )
         )
+
     return found
 
 
-_COMPATIBLE_DOSE_DIMS = {"dose", "dose_per_fx"}
-
-_REFUTATION_RE = re.compile(
-    r"\b(?:incorrect|false|wrong|inaccurate|untrue|erroneous|misleading|"
-    r"refute[ds]?|contradict[s]?|not\s+(?:the\s+)?(?:limit|constraint|correct|true|supported)|"
-    r"instead\s+of|rather\s+than|does\s+not\s+support|discrepancy)\b",
-    re.IGNORECASE,
-)
-
-
 def _is_refuted_in_answer(answer: str, q: NumericQuantity) -> bool:
-    """Return True if `q.raw_text` appears inside a sentence/clause that explicitly refutes it."""
     if not answer or not q.raw_text:
         return False
     for match in re.finditer(re.escape(q.raw_text), answer, re.IGNORECASE):
-        # Extract the enclosing sentence (between sentence-ending punctuation or string bounds)
         lo = max(answer.rfind(".", 0, match.start()), answer.rfind("\n", 0, match.start()))
         lo = 0 if lo < 0 else lo + 1
         hi_dot = answer.find(".", match.end())
@@ -221,25 +452,132 @@ def _is_refuted_in_answer(answer: str, q: NumericQuantity) -> bool:
     return False
 
 
-def _quantities_match(a: NumericQuantity, b: NumericQuantity, rel_tol: float = 0.01) -> bool:
+def _values_match(a: NumericQuantity, b: NumericQuantity, rel_tol: float = 0.01) -> bool:
+    if a.canonical_range_high is not None and b.canonical_range_high is None:
+        lo = a.canonical_value * (1.0 - rel_tol) - 1e-6
+        hi = a.canonical_range_high * (1.0 + rel_tol) + 1e-6
+        return lo <= b.canonical_value <= hi
+    if b.canonical_range_high is not None and a.canonical_range_high is None:
+        lo = b.canonical_value * (1.0 - rel_tol) - 1e-6
+        hi = b.canonical_range_high * (1.0 + rel_tol) + 1e-6
+        return lo <= a.canonical_value <= hi
+    if a.canonical_range_high is not None and b.canonical_range_high is not None:
+        return math.isclose(a.canonical_value, b.canonical_value, rel_tol=rel_tol, abs_tol=1e-6) and math.isclose(
+            a.canonical_range_high, b.canonical_range_high, rel_tol=rel_tol, abs_tol=1e-6
+        )
+    return math.isclose(a.canonical_value, b.canonical_value, rel_tol=rel_tol, abs_tol=1e-6)
+
+
+def _quantities_match(
+    a: NumericQuantity,
+    b: NumericQuantity,
+    rel_tol: float = 0.01,
+    *,
+    require_entity_compat: bool = True,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> bool:
     if a.dimension != b.dimension:
         return False
-    return math.isclose(a.canonical_value, b.canonical_value, rel_tol=rel_tol, abs_tol=1e-6)
+    if require_entity_compat and not _positive_entity_match(a.entity_context, b.entity_context, entity_lexicon):
+        return False
+    return _values_match(a, b, rel_tol=rel_tol)
 
 
-def _exact_dose_value_match(a: NumericQuantity, b: NumericQuantity, rel_tol: float = 0.01) -> bool:
-    """Allow an exact numeric match between `dose` and `dose_per_fx` (e.g. `18 Gy` vs `18 Gy/fx`)."""
+def _exact_dose_value_match(
+    a: NumericQuantity,
+    b: NumericQuantity,
+    rel_tol: float = 0.01,
+    *,
+    require_entity_compat: bool = True,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> bool:
     if a.dimension not in _COMPATIBLE_DOSE_DIMS or b.dimension not in _COMPATIBLE_DOSE_DIMS:
         return False
-    return math.isclose(a.canonical_value, b.canonical_value, rel_tol=rel_tol, abs_tol=1e-6)
+    if require_entity_compat and not _positive_entity_match(a.entity_context, b.entity_context, entity_lexicon):
+        return False
+    return _values_match(a, b, rel_tol=rel_tol)
 
 
-def _entity_overlap(ctx_a: str, ctx_b: str) -> float:
-    toks_a = set(ctx_a.split())
-    toks_b = set(ctx_b.split())
-    if not toks_a or not toks_b:
-        return 0.0
-    return len(toks_a & toks_b) / max(1, min(len(toks_a), len(toks_b)))
+def evaluate_gold_facts(
+    answer: str,
+    gold_facts: list[GoldFact],
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> tuple[float | None, float | None, float | None]:
+    """Score answer-level quantitative accuracy against structured `GoldFact`s (B2.4 & B3).
+
+    Returns `(gold_fact_recall, gold_fact_precision, critical_numeric_error_rate)`.
+    """
+    recall, precision, crit_rate, _ = _evaluate_gold_facts_detailed(
+        answer, gold_facts, entity_lexicon=entity_lexicon
+    )
+    return (recall, precision, crit_rate)
+
+
+def _evaluate_gold_facts_detailed(
+    answer: str,
+    gold_facts: list[GoldFact],
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> tuple[float | None, float | None, float | None, int]:
+    if not gold_facts:
+        return (None, None, None, 0)
+
+    ans_quantities = extract_quantities(answer)
+    if not ans_quantities:
+        return (0.0, None, 0.0, 0)
+
+    matched_facts = 0
+    wrong_facts = 0
+    used_ans_indices: set[int] = set()
+
+    for fact in gold_facts:
+        f_val, f_unit, f_dim = normalize_quantity(fact.value, fact.unit)
+        fact_ctx = f"{fact.entity} {fact.attribute}".lower()
+        fact_q = NumericQuantity(
+            value=fact.value,
+            unit=fact.unit,
+            canonical_value=f_val,
+            canonical_unit=f_unit,
+            dimension=f_dim,
+            entity_context=fact_ctx,
+            raw_text=f"{fact.value} {fact.unit}",
+            comparator=fact.comparator,
+        )
+
+        hit = False
+        entity_dim_matched_indices: list[int] = []
+        for idx, aq in enumerate(ans_quantities):
+            same_dim = (aq.dimension == fact_q.dimension) or (
+                aq.dimension in _COMPATIBLE_DOSE_DIMS and fact_q.dimension in _COMPATIBLE_DOSE_DIMS
+            )
+            if not same_dim:
+                continue
+            if not _positive_entity_match(aq.entity_context, fact_q.entity_context, entity_lexicon):
+                continue
+            entity_dim_matched_indices.append(idx)
+            if _values_match(aq, fact_q, rel_tol=fact.tolerance) and _comparators_compatible(
+                aq.comparator, fact_q.comparator
+            ):
+                hit = True
+                used_ans_indices.add(idx)
+                break
+
+        if hit:
+            matched_facts += 1
+        elif entity_dim_matched_indices:
+            wrong_facts += 1
+            used_ans_indices.update(entity_dim_matched_indices)
+
+    unrelated_count = len(ans_quantities) - len(used_ans_indices)
+    recall = round(matched_facts / len(gold_facts), 4)
+    precision = (
+        round(matched_facts / (matched_facts + wrong_facts), 4)
+        if (matched_facts + wrong_facts) > 0
+        else None
+    )
+    crit_rate = round(wrong_facts / len(gold_facts), 4)
+    return (recall, precision, crit_rate, unrelated_count)
 
 
 def audit_numeric_fidelity(
@@ -249,19 +587,32 @@ def audit_numeric_fidelity(
     citations_used: list[int] | None = None,
     reference_answer: str | None = None,
     refuted_traps: list[str] | None = None,
+    gold_facts: list[GoldFact] | None = None,
+    entity_lexicon: dict[str, set[str]] | None = None,
     rel_tol: float = 0.01,
 ) -> NumericAuditResult:
-    """Verify every numeric+unit quantity in `answer` against cited chunks and optional reference."""
+    """Verify answer quantities with positive entity-binding (B2): supported, contradicted, or unverified."""
+    gf_recall, gf_precision, gf_crit, gf_unrelated = _evaluate_gold_facts_detailed(
+        answer, gold_facts or [], entity_lexicon=entity_lexicon
+    )
+
     ans_quantities = extract_quantities(answer)
+    ref_quantities = extract_quantities(reference_answer) if reference_answer else []
+
     if not ans_quantities:
+        empty_answer_with_expected = (not (answer or "").strip()) and bool(gold_facts or ref_quantities)
         return NumericAuditResult(
-            numeric_fidelity_rate=None,
+            numeric_fidelity_rate=0.0 if empty_answer_with_expected else None,
             hard_numeric_contradiction_count=0,
             total_answer_quantities=0,
             supported_quantities=0,
+            numeric_unverified_count=0,
+            gold_fact_recall=gf_recall,
+            gold_fact_precision=gf_precision,
+            critical_numeric_error_rate=gf_crit,
+            gold_fact_unrelated_answer_numbers=gf_unrelated,
         )
 
-    # Build evidence pool: prioritize cited chunks, fallback to all retrieved chunks
     cited_pool: list[RetrievedChunk] = []
     if citations_used:
         chunk_by_rank = {c.rank: c for c in retrieved_chunks}
@@ -276,7 +627,6 @@ def audit_numeric_fidelity(
     all_retrieved_quantities: list[NumericQuantity] = []
     for chunk in retrieved_chunks:
         all_retrieved_quantities.extend(extract_quantities(chunk.text))
-    ref_quantities = extract_quantities(reference_answer) if reference_answer else []
     verification_pool = evidence_quantities + ref_quantities
     broad_pool = verification_pool + all_retrieved_quantities
 
@@ -284,11 +634,11 @@ def audit_numeric_fidelity(
     for trap in refuted_traps or []:
         trap_quantities.extend(extract_quantities(str(trap)))
 
-    # Identify which dimensions already have a verified/supported quantity in the answer
     supported_dims: set[str] = set()
     for q in ans_quantities:
         if any(
-            _quantities_match(q, ev, rel_tol=rel_tol) or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
+            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
             for ev in broad_pool
         ):
             supported_dims.add(q.dimension)
@@ -296,48 +646,41 @@ def audit_numeric_fidelity(
     supported = 0
     evaluated_count = 0
     contradictions: list[dict[str, Any]] = []
-    unsupported: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
 
     for q in ans_quantities:
         if any(
-            _quantities_match(q, ev, rel_tol=rel_tol) or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
+            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
             for ev in verification_pool
-        ):
-            supported += 1
-            evaluated_count += 1
-            continue
-        # Before flagging a contradiction against a different quantity in the same sentence,
-        # check if the exact numeric quantity is supported anywhere in the retrieved chunks.
-        if any(
-            _quantities_match(q, ev, rel_tol=rel_tol) or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
+        ) or any(
+            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
             for ev in broad_pool
         ):
             supported += 1
             evaluated_count += 1
             continue
 
-        # Exempt explicitly refuted/debunked false claims (e.g., "The claim of 90 Gy is incorrect; it is 45 Gy")
-        matches_trap = any(_quantities_match(q, tq, rel_tol=rel_tol) for tq in trap_quantities)
+        # Exempt explicitly refuted/debunked false claims
+        matches_trap = any(
+            _quantities_match(q, tq, rel_tol=rel_tol, require_entity_compat=False)
+            for tq in trap_quantities
+        )
         if _is_refuted_in_answer(answer, q) and (matches_trap or q.dimension in supported_dims):
             continue
 
         evaluated_count += 1
 
-        # Check for hard numeric contradiction: same dimension (and overlapping context or only candidate)
-        same_dim = [ev for ev in verification_pool if ev.dimension == q.dimension]
-        best_conflict: NumericQuantity | None = None
-        if same_dim:
-            scored = sorted(
-                same_dim,
-                key=lambda ev: (
-                    _entity_overlap(q.entity_context, ev.entity_context),
-                    -abs(ev.canonical_value - q.canonical_value),
-                ),
-                reverse=True,
-            )
-            best_conflict = scored[0]
-
-        if best_conflict is not None:
+        # Contradiction ONLY when same dimension AND positive entity match in lexicon
+        same_dim_pos = [
+            ev
+            for ev in verification_pool
+            if ev.dimension == q.dimension
+            and _positive_entity_match(q.entity_context, ev.entity_context, entity_lexicon)
+        ]
+        if same_dim_pos:
+            best_conflict = min(same_dim_pos, key=lambda ev: abs(ev.canonical_value - q.canonical_value))
             contradictions.append(
                 {
                     "answer_raw": q.raw_text,
@@ -349,7 +692,8 @@ def audit_numeric_fidelity(
                 }
             )
         else:
-            unsupported.append(
+            # B2.3: Unknown entity or no positive lexicon match -> unverified (never supported!)
+            unverified.append(
                 {
                     "answer_raw": q.raw_text,
                     "canonical": f"{q.canonical_value:g} {q.canonical_unit}",
@@ -358,12 +702,18 @@ def audit_numeric_fidelity(
                 }
             )
 
-    fidelity = round(supported / evaluated_count, 4) if evaluated_count > 0 else None
+    denom = supported + len(contradictions)
+    fidelity = round(supported / denom, 4) if denom > 0 else None
     return NumericAuditResult(
         numeric_fidelity_rate=fidelity,
         hard_numeric_contradiction_count=len(contradictions),
         total_answer_quantities=evaluated_count,
         supported_quantities=supported,
+        numeric_unverified_count=len(unverified),
         contradictions=contradictions,
-        unsupported=unsupported,
+        unsupported=unverified,
+        gold_fact_recall=gf_recall,
+        gold_fact_precision=gf_precision,
+        critical_numeric_error_rate=gf_crit,
+        gold_fact_unrelated_answer_numbers=gf_unrelated,
     )

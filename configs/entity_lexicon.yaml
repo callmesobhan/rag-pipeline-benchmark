@@ -1,0 +1,19 @@
+# Optional heuristic entity lexicon for Layer C deterministic entity-bound numeric verification.
+# Interventions (e.g., spacer, hydrogel) are intentionally excluded: interventions are not organs.
+# Override or extend per domain via `--entity-lexicon` or `entity_lexicon` argument.
+
+entities:
+  spinal_cord: [spinal, cord, myelopathy, cns]
+  kidney: [kidney, kidneys, renal, nephropathy, nephrotoxicity, mkd, egfr]
+  rectum: [rectal, rectum, bowel]
+  bladder: [bladder, vesical]
+  urethra: [urethra, urethral]
+  penile_bulb: [penile, bulb]
+  femoral_head: [femoral, femur]
+  prostate: [prostate, prostatic]
+  seminal_vesicles: [seminal, vesicle, vesicles]
+  liver: [liver, hepatic]
+  lung: [lung, pulmonary, nsclc, pneumonitis]
+  brainstem: [brainstem, chiasm, optic]
+  lu177: [lutetium, 177lu, lu-177, psma, psma-617]
+  fractionation: [fractionation, fraction, fractions, fx, bed, bed10, sbrt]

@@ -1,25 +1,36 @@
-"""Layer D — Per-Sentence Citation Attribution Auditor.
+"""Layer D — Per-Sentence Citation Attribution Auditor (with Pluggable EntailmentBackend & ALCE Necessity Test).
 
-Catches:
-1. Out-of-range / fabricated citation indices (`[99]` when only 5 chunks retrieved).
-2. Citation laundering (claim cites `[2]`, which does NOT entail the claim, even though `[1]` does).
-3. Uncited factual / numeric claims.
+Supports:
+- Bracketed numeric citations (`[1]`, `[1, 2]`, `[1-3]`), file/page citations (`[file.pdf, p. 3]`),
+  and author-year citations (`(Smith 2020, p. 3)`, `(Smith et al., 2020)`).
+- Post-period trailing citation normalization (`"Sentence A. [1] Sentence B."`).
+- ALCE-aligned citation recall (concatenated cited chunks entail claim) and necessity-based
+  citation precision (a citation `[k]` is relevant iff it supports alone OR removing it breaks support).
+- Explicit reporting of the entailment backend (`lexical_overlap_proxy`, `nli:...`, `llm_judge:...`).
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from rageval.metrics.numeric import _exact_dose_value_match, _quantities_match, extract_quantities
-from rageval.metrics.rgb import is_abstention
+from rageval.metrics.entailment import (
+    EntailmentBackend,
+    LexicalOverlapProxyBackend,
+    content_tokens,
+)
+from rageval.metrics.numeric import extract_quantities
+from rageval.metrics.rgb import is_abstention_clause
 from rageval.schemas import RetrievedChunk
 
-# Matches `[1]`, `[1, 2]`, or `[file.pdf, p. 3]`
 BRACKET_CITATION_RE = re.compile(r"\[([^\[\]]+)\]")
-INDEX_LIST_RE = re.compile(r"^\s*\d+(?:\s*,\s*\d+)*\s*$")
+AUTHOR_YEAR_RE = re.compile(
+    r"\(([A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?,?\s*\d{4}(?:,\s*p\.?\s*(\d+))?)\)"
+)
+INDEX_LIST_RE = re.compile(r"^\s*\d+(?:\s*[-,]\s*\d+)*\s*$")
 FILE_PAGE_RE = re.compile(
     r"^\s*(?P<source>[^,\]]+\.(?:pdf|md|txt|xml|docx))\s*(?:,\s*p\.?\s*(?P<page>\d+))?\s*$",
     re.IGNORECASE,
@@ -27,25 +38,15 @@ FILE_PAGE_RE = re.compile(
 
 # Normalize post-period trailing citations like "Sentence A. [1] Sentence B." -> "Sentence A [1]. Sentence B."
 _TRAILING_NUMERIC_CIT_RE = re.compile(
-    r"([.!?])\s*(\[\d+(?:\s*,\s*\d+)*\](?:\s*\[\d+(?:\s*,\s*\d+)*\])*)"
+    r"([.!?])\s*(\[\d+(?:\s*[-,]\s*\d+)*\](?:\s*\[\d+(?:\s*[-,]\s*\d+)*\])*)"
 )
 _TRAILING_FILE_CIT_RE = re.compile(
     r"([.!?])\s*(\[[^\[\]]+\.(?:pdf|md|txt|xml|docx)(?:\s*,\s*p\.?\s*\d+)?\])",
     re.IGNORECASE,
 )
 
-# Abbreviations whose trailing period should not split a sentence
 _ABBREV_RE = re.compile(r"\b(p|pp|fig|eq|dr|vs|al|eg|ie|no|ref)\.", re.IGNORECASE)
 _SENTENCE_BREAK_RE = re.compile(r"(?<!\d)\.(?:\s+|$)|(?<=[!?])\s+|\n+")
-
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "by", "for",
-    "with", "from", "as", "is", "are", "was", "were", "be", "been", "being",
-    "that", "this", "these", "those", "it", "its", "they", "their", "we", "our",
-    "not", "but", "if", "then", "than", "can", "may", "might", "should", "must",
-    "also", "such", "into", "about", "between", "through", "during", "after",
-    "before", "above", "below", "under", "over", "based", "according", "shows",
-}
 
 _NON_FACTUAL_PREFIXES = (
     "in summary",
@@ -78,14 +79,16 @@ class ClaimAudit:
 class CitationAuditResult:
     citation_validity_rate: float | None
     targeted_entailment_rate: float | None  # ALCE Citation Recall
-    citation_precision: float | None        # ALCE Citation Precision (penalizes citation spam)
-    citation_f1: float | None               # Harmonic mean of ALCE Citation Precision & Recall
+    citation_precision: float | None        # ALCE Necessity-Based Citation Precision
+    citation_f1: float | None               # Harmonic mean of Precision & Recall
     uncited_factual_claim_rate: float | None
     citation_laundering_count: int
     total_citations: int
     valid_citations: int
     total_factual_claims: int
     uncited_factual_claims: int
+    entailment_backend: str = "lexical_overlap_proxy"
+    entailment_unverified_count: int = 0
     claims: list[ClaimAudit] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,6 +103,8 @@ class CitationAuditResult:
             "valid_citations": self.valid_citations,
             "total_factual_claims": self.total_factual_claims,
             "uncited_factual_claims": self.uncited_factual_claims,
+            "entailment_backend": self.entailment_backend,
+            "entailment_unverified_count": self.entailment_unverified_count,
             "claims": [c.to_dict() for c in self.claims],
         }
 
@@ -116,8 +121,8 @@ def split_sentences(text: str) -> list[str]:
     if not text or not text.strip():
         return []
     normalized = normalize_trailing_citations(text.strip())
-    # Protect dots inside bracketed citations like [file.pdf, p. 3] and common abbreviations
     protected = BRACKET_CITATION_RE.sub(lambda m: m.group(0).replace(".", "\u0000"), normalized)
+    protected = AUTHOR_YEAR_RE.sub(lambda m: m.group(0).replace(".", "\u0000"), protected)
     protected = _ABBREV_RE.sub(lambda m: m.group(1) + "\u0000", protected)
     parts = _SENTENCE_BREAK_RE.split(protected)
     sentences: list[str] = []
@@ -128,51 +133,43 @@ def split_sentences(text: str) -> list[str]:
     return sentences
 
 
-def _content_tokens(text: str) -> set[str]:
-    clean = BRACKET_CITATION_RE.sub(" ", text.lower())
-    tokens = re.findall(r"[a-z0-9][a-z0-9_-]{2,}", clean)
-    return {t for t in tokens if t not in _STOPWORDS}
-
-
 def _is_factual_sentence(sentence: str) -> bool:
     low = sentence.strip().lower()
     if any(low.startswith(pref) for pref in _NON_FACTUAL_PREFIXES):
         return False
-    if is_abstention(sentence):
+    if is_abstention_clause(sentence):
         return False
     if extract_quantities(sentence):
         return True
     if re.search(r"\d", sentence):
         return True
-    return len(_content_tokens(sentence)) >= 4
+    return len(content_tokens(sentence)) >= 4
 
 
 def _deterministic_entails(claim: str, chunk_text: str) -> bool:
-    """Check whether `chunk_text` strictly supports `claim` (numbers + content tokens)."""
-    claim_clean = BRACKET_CITATION_RE.sub(" ", claim).strip()
-    claim_quantities = extract_quantities(claim_clean)
-    if claim_quantities:
-        chunk_quantities = extract_quantities(chunk_text)
-        for q in claim_quantities:
-            if not any(
-                _quantities_match(q, cq) or _exact_dose_value_match(q, cq)
-                for cq in chunk_quantities
-            ):
-                return False
+    """Backward-compatible wrapper around `LexicalOverlapProxyBackend`."""
+    return LexicalOverlapProxyBackend().entails(claim, chunk_text)
 
-    claim_toks = _content_tokens(claim_clean)
-    if not claim_toks:
-        return True
-    chunk_toks = _content_tokens(chunk_text)
-    overlap = len(claim_toks & chunk_toks) / len(claim_toks)
-    return overlap >= 0.45
+
+def _expand_index_spec(inner: str) -> list[int]:
+    indices: list[int] = []
+    for part in inner.split(","):
+        p = part.strip()
+        if "-" in p:
+            lo_s, hi_s = p.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo <= hi and (hi - lo) <= 50:
+                indices.extend(range(lo, hi + 1))
+        elif p.isdigit():
+            indices.append(int(p))
+    return indices
 
 
 def _resolve_citations(
     sentence: str,
     chunks: list[RetrievedChunk],
 ) -> tuple[list[str], list[int], list[str]]:
-    """Parse all inline bracket citations in a sentence and resolve them to chunk ranks."""
+    """Parse bracketed (`[1]`, `[file.pdf, p. 3]`) and author-year (`(Smith 2020, p. 3)`) citations."""
     by_rank = {c.rank: c for c in chunks}
     raw_refs: list[str] = []
     resolved: list[int] = []
@@ -181,8 +178,7 @@ def _resolve_citations(
     for match in BRACKET_CITATION_RE.finditer(sentence):
         inner = match.group(1).strip()
         if INDEX_LIST_RE.match(inner):
-            for tok in inner.split(","):
-                idx = int(tok.strip())
+            for idx in _expand_index_spec(inner):
                 raw_refs.append(f"[{idx}]")
                 if idx in by_rank:
                     if idx not in resolved:
@@ -209,6 +205,25 @@ def _resolve_citations(
             else:
                 invalid.append(f"[{inner}]")
 
+    # Author-year citations like "(Smith 2020, p. 3)"
+    for match in AUTHOR_YEAR_RE.finditer(sentence):
+        raw = f"({match.group(1)})"
+        raw_refs.append(raw)
+        author = match.group(1).split()[0].rstrip(",").lower()
+        target_page = int(match.group(2)) if match.group(2) else None
+        matched_ranks = [
+            c.rank
+            for c in chunks
+            if (author in c.source.lower() or author in c.text.lower())
+            and (target_page is None or c.page is None or c.page == target_page)
+        ]
+        if matched_ranks:
+            for r in matched_ranks:
+                if r not in resolved:
+                    resolved.append(r)
+        else:
+            invalid.append(raw)
+
     return raw_refs, resolved, invalid
 
 
@@ -217,32 +232,44 @@ def audit_citations(
     retrieved_chunks: list[RetrievedChunk],
     *,
     entailment_fn: Callable[[str, str], bool] | None = None,
+    backend: EntailmentBackend | None = None,
+    is_answerable: bool = True,
 ) -> CitationAuditResult:
-    """Audit per-sentence citation validity, targeted entailment, and uncited factual claims."""
+    """Audit per-sentence citation validity, ALCE recall & necessity precision, and laundering."""
+    active_backend = backend or LexicalOverlapProxyBackend()
+    entails = entailment_fn or active_backend.entails
+    backend_name = "custom_callable" if entailment_fn is not None else active_backend.name
+
     sentences = split_sentences(answer)
     if not sentences:
+        # P0-6: Empty answer on an answerable case scores 0.0 instead of None
+        zero_if_ans = 0.0 if is_answerable and retrieved_chunks else None
         return CitationAuditResult(
-            citation_validity_rate=None,
-            targeted_entailment_rate=None,
-            citation_precision=None,
-            citation_f1=None,
+            citation_validity_rate=zero_if_ans,
+            targeted_entailment_rate=zero_if_ans,
+            citation_precision=zero_if_ans,
+            citation_f1=zero_if_ans,
             uncited_factual_claim_rate=None,
             citation_laundering_count=0,
             total_citations=0,
             valid_citations=0,
             total_factual_claims=0,
             uncited_factual_claims=0,
+            entailment_backend=backend_name,
         )
 
-    entails = entailment_fn or _deterministic_entails
+    def _check_entails(claim: str, premise: str) -> bool | None:
+        return entails(claim, premise)
+
     by_rank = {c.rank: c for c in retrieved_chunks}
 
     total_citations = 0
     valid_citations = 0
-    supported_individual_citations = 0
+    relevant_individual_citations = 0
     cited_claims_evaluated = 0
     cited_claims_entailed = 0
     laundering_count = 0
+    entailment_unverified_count = 0
     total_factual = 0
     uncited_factual = 0
     claim_audits: list[ClaimAudit] = []
@@ -264,20 +291,36 @@ def audit_citations(
         if raw_refs:
             cited_claims_evaluated += 1
             if resolved_ranks:
-                per_rank_support = [entails(sent, by_rank[r].text) for r in resolved_ranks if r in by_rank]
-                supported_individual_citations += sum(1 for ok in per_rank_support if ok)
-                cited_text = "\n".join(by_rank[r].text for r in resolved_ranks if r in by_rank)
-                entailed_by_cited = any(per_rank_support) or entails(sent, cited_text)
+                concat_cited = "\n".join(by_rank[r].text for r in resolved_ranks if r in by_rank)
+                concat_verdict = _check_entails(sent, concat_cited)
+                per_rank_verdicts = {
+                    r: _check_entails(sent, by_rank[r].text) for r in resolved_ranks if r in by_rank
+                }
+                if concat_verdict is None and all(v is None for v in per_rank_verdicts.values()):
+                    entailed_by_cited = None
+                    entailment_unverified_count += 1
+                else:
+                    full_entails = bool(concat_verdict is True or any(v is True for v in per_rank_verdicts.values()))
+                    entailed_by_cited = full_entails
+
+                    # ALCE necessity test for Citation Precision (Gao et al., EMNLP 2023)
+                    for r, alone_verdict in per_rank_verdicts.items():
+                        if alone_verdict is True:
+                            relevant_individual_citations += 1
+                        elif full_entails and len(resolved_ranks) > 1:
+                            without_r = "\n".join(
+                                by_rank[other].text for other in resolved_ranks if other != r and other in by_rank
+                            )
+                            if _check_entails(sent, without_r) is False:
+                                relevant_individual_citations += 1
             else:
                 entailed_by_cited = False
 
-            if entailed_by_cited:
+            if entailed_by_cited is True:
                 cited_claims_entailed += 1
-            elif resolved_ranks:
-                # Citation laundering: cited valid chunk(s) do NOT entail the claim,
-                # while some OTHER uncited chunk in the retrieved pool actually does.
+            elif entailed_by_cited is False and resolved_ranks:
                 other_chunks = [c for c in retrieved_chunks if c.rank not in resolved_ranks]
-                if any(entails(sent, oc.text) for oc in other_chunks):
+                if any(_check_entails(sent, oc.text) is True for oc in other_chunks):
                     entailed_by_other = True
                     laundering_count += 1
 
@@ -293,24 +336,32 @@ def audit_citations(
             )
         )
 
-    validity_rate = round(valid_citations / total_citations, 4) if total_citations > 0 else None
-    entailment_rate = (
-        round(cited_claims_entailed / cited_claims_evaluated, 4)
-        if cited_claims_evaluated > 0
-        else None
-    )
-    cit_precision = (
-        round(supported_individual_citations / total_citations, 4)
-        if total_citations > 0
-        else None
-    )
-    cit_f1: float | None = None
-    if cit_precision is not None and entailment_rate is not None:
-        cit_f1 = (
-            round(2 * cit_precision * entailment_rate / (cit_precision + entailment_rate), 4)
-            if (cit_precision + entailment_rate) > 0
-            else 0.0
+    if total_citations == 0 and total_factual > 0 and is_answerable:
+        # P0-6: Factual answer with zero citations scores 0.0 on citation F1 (cannot escape denominator)
+        validity_rate = 0.0
+        entailment_rate = 0.0
+        cit_precision = 0.0
+        cit_f1 = 0.0
+    else:
+        validity_rate = round(valid_citations / total_citations, 4) if total_citations > 0 else None
+        entailment_rate = (
+            round(cited_claims_entailed / cited_claims_evaluated, 4)
+            if cited_claims_evaluated > 0
+            else None
         )
+        cit_precision = (
+            round(relevant_individual_citations / total_citations, 4)
+            if total_citations > 0
+            else None
+        )
+        cit_f1 = None
+        if cit_precision is not None and entailment_rate is not None:
+            cit_f1 = (
+                round(2 * cit_precision * entailment_rate / (cit_precision + entailment_rate), 4)
+                if (cit_precision + entailment_rate) > 0
+                else 0.0
+            )
+
     uncited_rate = round(uncited_factual / total_factual, 4) if total_factual > 0 else None
 
     return CitationAuditResult(
@@ -324,5 +375,7 @@ def audit_citations(
         valid_citations=valid_citations,
         total_factual_claims=total_factual,
         uncited_factual_claims=uncited_factual,
+        entailment_backend=backend_name,
+        entailment_unverified_count=entailment_unverified_count,
         claims=claim_audits,
     )

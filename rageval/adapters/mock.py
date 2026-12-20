@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
 
 from rageval.adapters.base import extract_citation_indices, register_adapter
 from rageval.schemas import ADAPTER_PROTOCOL_VERSION, IngestReport, RAGResponse, RetrievedChunk

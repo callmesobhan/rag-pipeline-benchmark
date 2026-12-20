@@ -7,10 +7,17 @@ from rageval.metrics.adversarial import (
     evaluate_style_calibration,
 )
 from rageval.metrics.citations import CitationAuditResult, audit_citations
+from rageval.metrics.entailment import (
+    EntailmentBackend,
+    JudgeEntailmentBackend,
+    LexicalOverlapProxyBackend,
+    NLIEntailmentBackend,
+)
 from rageval.metrics.ingestion import (
     CorpusAuditReport,
     audit_corpus,
     compute_effective_recall,
+    compute_per_question_effective_recall,
     create_raster_scanned_pdf,
 )
 from rageval.metrics.ir import compute_ir_metrics
@@ -18,7 +25,9 @@ from rageval.metrics.numeric import (
     NumericAuditResult,
     NumericQuantity,
     audit_numeric_fidelity,
+    evaluate_gold_facts,
     extract_quantities,
+    load_entity_lexicon,
     normalize_quantity,
 )
 from rageval.metrics.ragchecker import (
@@ -26,29 +35,41 @@ from rageval.metrics.ragchecker import (
     audit_claim_diagnostics,
     decompose_atomic_claims,
 )
+from rageval.metrics.registry import METRIC_REGISTRY, MetricSpec, get_metric_spec, metric_applies
 from rageval.metrics.rgb import RGBRobustnessAudit, evaluate_rgb_robustness, is_abstention
 
 __all__ = [
-    "compute_ir_metrics",
-    "NumericQuantity",
-    "NumericAuditResult",
-    "extract_quantities",
-    "normalize_quantity",
-    "audit_numeric_fidelity",
+    "METRIC_REGISTRY",
     "CitationAuditResult",
-    "audit_citations",
     "CorpusAuditReport",
-    "audit_corpus",
-    "compute_effective_recall",
-    "create_raster_scanned_pdf",
     "CounterEvidenceAudit",
-    "StyleCalibrationAudit",
-    "evaluate_counter_evidence",
-    "evaluate_style_calibration",
+    "EntailmentBackend",
+    "JudgeEntailmentBackend",
+    "LexicalOverlapProxyBackend",
+    "MetricSpec",
+    "NLIEntailmentBackend",
+    "NumericAuditResult",
+    "NumericQuantity",
     "RAGCheckerDiagnostics",
-    "audit_claim_diagnostics",
-    "decompose_atomic_claims",
     "RGBRobustnessAudit",
+    "StyleCalibrationAudit",
+    "audit_citations",
+    "audit_claim_diagnostics",
+    "audit_corpus",
+    "audit_numeric_fidelity",
+    "compute_effective_recall",
+    "compute_ir_metrics",
+    "compute_per_question_effective_recall",
+    "create_raster_scanned_pdf",
+    "decompose_atomic_claims",
+    "evaluate_counter_evidence",
+    "evaluate_gold_facts",
     "evaluate_rgb_robustness",
+    "evaluate_style_calibration",
+    "extract_quantities",
+    "get_metric_spec",
     "is_abstention",
+    "load_entity_lexicon",
+    "metric_applies",
+    "normalize_quantity",
 ]

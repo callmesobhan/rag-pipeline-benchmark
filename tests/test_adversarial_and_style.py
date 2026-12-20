@@ -60,7 +60,7 @@ def test_style_calibration_flags_distorted_metrics():
     assert audit.length_compliant is True
     assert audit.format_compliant is True
     assert audit.verbatim_quote_ratio is not None and audit.verbatim_quote_ratio >= 0.7
-    assert "answer_relevancy" in audit.style_distorted_metrics
+    assert "holistic_answer_relevancy" in audit.style_distorted_metrics
 
     ans_bullets = "- Half-life: 6.65 days (159.6 hours) [1]\n- Beta Emax: 0.497 MeV [1]\n- Gamma: 208 keV [1]"
     b_audit = evaluate_style_calibration(ans_bullets, chunks, style="bulleted", length="shorter")

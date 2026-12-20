@@ -1,11 +1,11 @@
-"""Versioned data schemas for adapters, evaluation datasets, and benchmark records."""
+"""Versioned data schemas for adapters, evaluation datasets, gold facts, and benchmark records."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-ADAPTER_PROTOCOL_VERSION = "1.0"
+ADAPTER_PROTOCOL_VERSION = "1.1"
 
 
 @dataclass
@@ -128,16 +128,45 @@ class CounterEvidenceExpectation:
 
 
 @dataclass
+class GoldFact:
+    """Structured quantitative fact expected in the answer (P0-3 answer-level fact accuracy)."""
+
+    entity: str
+    attribute: str
+    value: float
+    unit: str = ""
+    tolerance: float = 0.01  # relative tolerance
+    comparator: str = "="  # "=" | "<" | "<=" | ">" | ">="
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GoldFact:
+        return cls(
+            entity=str(data["entity"]),
+            attribute=str(data.get("attribute", "")),
+            value=float(data["value"]),
+            unit=str(data.get("unit", "")),
+            tolerance=float(data.get("tolerance", 0.01)),
+            comparator=str(data.get("comparator", "=")),
+        )
+
+
+@dataclass
 class EvalCase:
-    """Single frozen benchmark question with optional gold references and track metadata."""
+    """Single frozen benchmark question with optional gold references, page targets, and gold facts."""
 
     case_id: str
     question: str
-    track: str = "standard"  # standard | long_context | acronym | numeric_trap | counter_evidence | raster_pdf | style
+    track: str = "standard"
     reference_answer: str | None = None
     gold_sources: list[str] = field(default_factory=list)
+    gold_pages: list[dict[str, Any]] = field(default_factory=list)  # [{"source": "a.pdf", "page": 2}]
     gold_chunk_ids: list[str] = field(default_factory=list)
     gold_substrings: list[str] = field(default_factory=list)
+    qrels: dict[str, float] = field(default_factory=dict)  # graded relevance {target_key: grade}
+    gold_facts: list[GoldFact] = field(default_factory=list)
     style: str = "standard"
     length: str = "balanced"
     top_k: int = 6
@@ -146,8 +175,7 @@ class EvalCase:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        return d
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EvalCase:
@@ -157,8 +185,11 @@ class EvalCase:
             track=str(data.get("track", "standard")),
             reference_answer=data.get("reference_answer"),
             gold_sources=list(data.get("gold_sources") or []),
+            gold_pages=list(data.get("gold_pages") or []),
             gold_chunk_ids=list(data.get("gold_chunk_ids") or []),
             gold_substrings=list(data.get("gold_substrings") or []),
+            qrels={str(k): float(v) for k, v in (data.get("qrels") or {}).items()},
+            gold_facts=[GoldFact.from_dict(f) for f in (data.get("gold_facts") or [])],
             style=str(data.get("style", "standard")),
             length=str(data.get("length", "balanced")),
             top_k=int(data.get("top_k", 6)),
@@ -183,6 +214,9 @@ class EvalRecord:
     metrics: dict[str, float | None] = field(default_factory=dict)
     diagnostics: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    status: str = "ok"  # "ok" | "error"
+    error: str | None = None
+    is_mock: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,6 +229,9 @@ class EvalRecord:
             "metrics": dict(self.metrics),
             "diagnostics": dict(self.diagnostics),
             "warnings": list(self.warnings),
+            "status": self.status,
+            "error": self.error,
+            "is_mock": self.is_mock,
         }
 
     @classmethod
@@ -209,4 +246,7 @@ class EvalRecord:
             metrics=dict(data.get("metrics") or {}),
             diagnostics=dict(data.get("diagnostics") or {}),
             warnings=list(data.get("warnings") or []),
+            status=str(data.get("status", "ok")),
+            error=data.get("error"),
+            is_mock=bool(data.get("is_mock", False)),
         )

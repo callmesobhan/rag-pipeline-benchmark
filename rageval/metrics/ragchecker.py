@@ -54,10 +54,11 @@ def _chunk_matches_gold(chunk: RetrievedChunk, case: EvalCase) -> bool:
         return True
     if case.gold_substrings and any(s.lower() in chunk.text.lower() for s in case.gold_substrings):
         return True
-    if case.gold_sources and not case.gold_substrings:
-        if any(chunk.source.lower().endswith(src.lower()) for src in case.gold_sources):
-            return True
-    return False
+    return bool(
+        case.gold_sources
+        and not case.gold_substrings
+        and any(chunk.source.lower().endswith(src.lower()) for src in case.gold_sources)
+    )
 
 
 def audit_claim_diagnostics(

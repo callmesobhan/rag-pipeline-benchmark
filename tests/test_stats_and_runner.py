@@ -81,7 +81,7 @@ def test_checkpoint_and_resume_skips_completed_cases(tmp_path: Path):
         )
 
     adapter = MockRAGAdapter(name="resume-pipe", handler=handler)
-    runner = BenchmarkRunner(output_root=tmp_path, judge=MockJudgeClient("qwen3:32b"))
+    runner = BenchmarkRunner(output_root=tmp_path, judge=MockJudgeClient("qwen3:32b"), allow_mock=True)
 
     # First run: execute only first 2 cases to simulate Colab/Kaggle timeout
     runner.run([adapter], cases[:2], run_id="ckpt_test", ingest_corpus=False, resume=True)
@@ -90,8 +90,8 @@ def test_checkpoint_and_resume_skips_completed_cases(tmp_path: Path):
     records_file = tmp_path / "ckpt_test" / "resume-pipe" / "records.jsonl"
     assert len(load_checkpoint_records(records_file)) == 2
 
-    # Second run with same run_id and all 3 cases: must only call adapter for q3!
-    res = runner.run([adapter], cases, run_id="ckpt_test", ingest_corpus=False, resume=True)
+    # Second run with same run_id and all 3 cases (force_resume since case list expanded): must only call adapter for q3!
+    res = runner.run([adapter], cases, run_id="ckpt_test", ingest_corpus=False, resume=True, force_resume=True)
     assert len(call_log) == 3
     assert call_log[-1] == "Lu-177 activity?"
     assert len(res.records_by_pipeline["resume-pipe"]) == 3
@@ -109,7 +109,7 @@ def test_reference_free_mode_and_report_generation(tmp_path: Path):
     a1 = MockRAGAdapter(name="pipe-a", model_name="medgemma-e4b", latency_ms=15.0)
     a2 = MockRAGAdapter(name="pipe-b", model_name="llama3.3:8b", latency_ms=22.0)
 
-    runner = BenchmarkRunner(output_root=tmp_path, judge=judge, reference_free=True)
+    runner = BenchmarkRunner(output_root=tmp_path, judge=judge, reference_free=True, allow_mock=True)
     result = runner.run(
         adapters=[a1, a2],
         cases=cases,
@@ -118,11 +118,11 @@ def test_reference_free_mode_and_report_generation(tmp_path: Path):
         dataset_sha256=sha,
     )
 
-    # Reference-free omits context_recall and answer_correctness
+    # Reference-free omits holistic_context_recall and holistic_answer_correctness
     s1 = result.pipeline_summaries["pipe-a"]
-    assert s1.mean_metrics["context_recall"] is None
-    assert s1.mean_metrics["answer_correctness"] is None
-    assert s1.mean_metrics["faithfulness"] is not None
+    assert s1.mean_metrics["holistic_context_recall"] is None
+    assert s1.mean_metrics["holistic_answer_correctness"] is None
+    assert s1.mean_metrics["holistic_faithfulness"] is not None
     # Anti-self-preference guard must warn because pipe-a uses medgemma-e4b and judge_b is gemma3:27b
     assert any("ANTI_SELF_PREFERENCE_WARNING" in w for w in s1.warnings)
     # Layer E must detect scanned_dose_table.pdf (1 of 4 files -> coverage < 1.0)
@@ -176,6 +176,7 @@ def test_cli_end_to_end(tmp_path: Path, capsys):
             str(tmp_path),
             "--run-id",
             "cli_smoke",
+            "--allow-mock",
         ]
     )
     assert rc_run == 0

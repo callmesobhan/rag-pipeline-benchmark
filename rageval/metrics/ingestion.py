@@ -1,18 +1,17 @@
-"""Layer E — Ingestion Coverage Gate & Coverage-Adjusted Effective Recall.
+"""Layer E — Independent Corpus Ingestion Audit & Page-Level Effective Recall (B10).
 
-Detects silent PDF/document ingestion blind spots before running RAGAS:
+Detects silent PDF/document ingestion blind spots:
 - `empty_or_scanned`: image-only or empty pages (`char_count < 20`)
 - `garbled_encoding`: `(cid:...)` glyphs or low printable ratio
 - `low_density`: sparse figure/table pages (`20 <= char_count < 80`)
-
-Also provides `create_raster_scanned_pdf()` for the Raster/Scanned PDF Challenge Track.
+- `extraction_unavailable`: multi-page PDF pages when `pypdf` is unavailable (excluded from denominator)
 """
 
 from __future__ import annotations
 
 import re
 import zlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +31,7 @@ class CorpusAuditReport:
     garbled_encoding_pages: int
     low_density_pages: int
     ingestion_coverage_pct: float
+    extraction_unavailable_pages: int = 0
     page_diagnostics: list[PageDiagnostic] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,6 +43,7 @@ class CorpusAuditReport:
             "empty_or_scanned_pages": self.empty_or_scanned_pages,
             "garbled_encoding_pages": self.garbled_encoding_pages,
             "low_density_pages": self.low_density_pages,
+            "extraction_unavailable_pages": self.extraction_unavailable_pages,
             "ingestion_coverage_pct": self.ingestion_coverage_pct,
             "page_diagnostics": [p.to_dict() for p in self.page_diagnostics],
         }
@@ -69,7 +70,11 @@ def classify_page_text(
     if char_count < empty_threshold:
         status = "empty_or_scanned"
         notes = "No selectable text extracted (likely raster/scanned image page)."
-    elif cid_count >= 3 or (cid_count > 0 and cid_count / max(1, len(stripped.split())) > 0.1) or printable_ratio < 0.75:
+    elif (
+        cid_count >= 3
+        or (cid_count > 0 and cid_count / max(1, len(stripped.split())) > 0.1)
+        or printable_ratio < 0.75
+    ):
         status = "garbled_encoding"
         notes = f"Garbled font/encoding detected ({cid_count} cid tokens, printable={printable_ratio:.2f})."
     elif char_count < low_density_threshold:
@@ -90,14 +95,18 @@ def classify_page_text(
     )
 
 
-def _extract_pdf_pages_fallback(pdf_path: Path) -> list[str]:
-    """Pure-Python fallback PDF text extractor when `pypdf` is not installed."""
+def _extract_pdf_pages_fallback(pdf_path: Path) -> list[str | None]:
+    """Pure-Python fallback when `pypdf` is unavailable.
+
+    B10.2: For multi-page PDFs, returns `[None, ...]` so pages are marked `extraction_unavailable`
+    instead of falsely dumping all text on page 1 and marking pages 2..N empty.
+    """
     raw = pdf_path.read_bytes()
-    # Count /Type /Page objects (excluding /Pages)
     page_markers = re.findall(rb"/Type\s*/Page(?!s)\b", raw)
     num_pages = max(1, len(page_markers))
+    if num_pages > 1:
+        return [None] * num_pages
 
-    # Extract text inside PDF literal strings `(...) Tj` or `[(...)] TJ` across streams
     extracted_chunks: list[str] = []
     for stream_match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.DOTALL):
         stream_data = stream_match.group(1)
@@ -109,16 +118,10 @@ def _extract_pdf_pages_fallback(pdf_path: Path) -> list[str]:
         for op in text_ops:
             extracted_chunks.append(op.decode("latin-1", errors="ignore"))
 
-    full_text = " ".join(extracted_chunks).strip()
-    if num_pages == 1:
-        return [full_text]
-    # Distribute across pages if multiple pages exist in fallback mode
-    pages = [""] * num_pages
-    pages[0] = full_text
-    return pages
+    return [" ".join(extracted_chunks).strip()]
 
 
-def extract_pdf_page_texts(pdf_path: Path) -> list[str]:
+def extract_pdf_page_texts(pdf_path: Path) -> list[str | None]:
     """Extract per-page text using `pypdf` if available, else pure-Python fallback."""
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]
@@ -134,11 +137,7 @@ def audit_corpus(
     *,
     external_diagnostics: list[PageDiagnostic] | None = None,
 ) -> CorpusAuditReport:
-    """Audit a raw corpus directory for silent ingestion blind spots.
-
-    If `external_diagnostics` (e.g., from `PureRAGAdapter`'s `/api/audit/blindspots`) are
-    provided, they are merged/used directly.
-    """
+    """Audit a raw corpus directory for silent ingestion blind spots."""
     corpus_path = Path(corpus_dir)
     if external_diagnostics:
         diagnostics = list(external_diagnostics)
@@ -160,10 +159,21 @@ def audit_corpus(
                 if ext == ".pdf":
                     pages = extract_pdf_page_texts(file_path)
                     for idx, page_text in enumerate(pages, start=1):
-                        diagnostics.append(classify_page_text(rel, idx, page_text))
+                        if page_text is None:
+                            diagnostics.append(
+                                PageDiagnostic(
+                                    source=rel,
+                                    page=idx,
+                                    char_count=0,
+                                    status="extraction_unavailable",
+                                    printable_ratio=0.0,
+                                    notes="pypdf unavailable for multi-page PDF extraction.",
+                                )
+                            )
+                        else:
+                            diagnostics.append(classify_page_text(rel, idx, page_text))
                 else:
                     text = file_path.read_text(encoding="utf-8", errors="ignore")
-                    # Split markdown/text on explicit page breaks if present
                     raw_pages = text.split("\f") if "\f" in text else [text]
                     for idx, page_text in enumerate(raw_pages, start=1):
                         diagnostics.append(classify_page_text(rel, idx, page_text))
@@ -173,7 +183,10 @@ def audit_corpus(
     empty_scanned = sum(1 for d in diagnostics if d.status == "empty_or_scanned")
     garbled = sum(1 for d in diagnostics if d.status == "garbled_encoding")
     low_density = sum(1 for d in diagnostics if d.status == "low_density")
-    coverage_pct = round(healthy / total_pages, 4) if total_pages > 0 else 1.0
+    unavailable = sum(1 for d in diagnostics if d.status == "extraction_unavailable")
+    # Exclude extraction_unavailable pages from the coverage denominator (B10.2)
+    evaluable_pages = total_pages - unavailable
+    coverage_pct = round(healthy / evaluable_pages, 4) if evaluable_pages > 0 else 1.0
 
     return CorpusAuditReport(
         corpus_dir=str(corpus_path),
@@ -183,6 +196,7 @@ def audit_corpus(
         empty_or_scanned_pages=empty_scanned,
         garbled_encoding_pages=garbled,
         low_density_pages=low_density,
+        extraction_unavailable_pages=unavailable,
         ingestion_coverage_pct=coverage_pct,
         page_diagnostics=diagnostics,
     )
@@ -192,22 +206,101 @@ def compute_effective_recall(
     ingestion_coverage_pct: float,
     context_recall: float | None,
 ) -> float | None:
-    """Compute Coverage-Adjusted Effective Recall = `ingestion_coverage_pct * context_recall`."""
+    """Legacy corpus-wide heuristic: `ingestion_coverage_pct * context_recall`.
+
+    Prefer `compute_per_question_effective_recall()` for page-level accuracy.
+    """
     if context_recall is None:
         return None
     return round(max(0.0, min(1.0, ingestion_coverage_pct)) * max(0.0, min(1.0, context_recall)), 4)
 
 
-def create_raster_scanned_pdf(output_path: Path | str, *, width: int = 32, height: int = 16) -> Path:
-    """Programmatically generate a valid minimal image-only (raster/scanned) PDF with zero text layer.
+def compute_per_question_effective_recall(
+    retrieved_chunks: list[Any],
+    case: Any,
+    corpus_audit: CorpusAuditReport | None,
+    *,
+    base_recall: float | None = None,
+) -> float | None:
+    """Compute page-level per-question Effective Recall (B10.1).
 
-    Used for the Layer E Raster/Scanned PDF Challenge Track to test whether a pipeline
-    silently drops image-only pages or heals them via OCR/VLM.
+    - `gold_pages`: operates on `(source, page)` pairs. A broken page target counts as
+      retrieved ONLY if a retrieved chunk has the exact same `(source, page)`.
+    - `gold_sources` alone: whole-file target, counts as broken ONLY if ALL pages of that
+      file are non-ok, and counts as retrieved if any chunk from that file was retrieved.
     """
+    from rageval.metrics.ir import compute_ir_metrics
+
+    ir = compute_ir_metrics(retrieved_chunks, case)
+    q_recall = base_recall if base_recall is not None else ir.get("recall_at_5")
+    if q_recall is None:
+        return None
+
+    if corpus_audit is None or not corpus_audit.page_diagnostics:
+        return round(q_recall, 4)
+
+    broken_pages: set[tuple[str, int]] = {
+        (Path(d.source).name.lower(), int(d.page))
+        for d in corpus_audit.page_diagnostics
+        if d.status != "ok"
+    }
+    if not broken_pages:
+        return round(q_recall, 4)
+
+    pages_by_source: dict[str, list[PageDiagnostic]] = {}
+    for d in corpus_audit.page_diagnostics:
+        pages_by_source.setdefault(Path(d.source).name.lower(), []).append(d)
+
+    retrieved_page_pairs: set[tuple[str, int]] = {
+        (Path(c.source).name.lower(), int(c.page))
+        for c in retrieved_chunks
+        if getattr(c, "page", None) is not None
+    }
+    retrieved_sources: set[str] = {Path(c.source).name.lower() for c in retrieved_chunks}
+
+    gold_pages = getattr(case, "gold_pages", None) or []
+    if gold_pages:
+        targets: list[tuple[str, int | None]] = [
+            (Path(str(gp.get("source", ""))).name.lower(), int(gp["page"]) if gp.get("page") is not None else None)
+            for gp in gold_pages
+        ]
+        missed_broken = 0
+        for src, pg in targets:
+            if pg is not None:
+                if (src, pg) in broken_pages and (src, pg) not in retrieved_page_pairs:
+                    missed_broken += 1
+            else:
+                file_diags = pages_by_source.get(src, [])
+                all_broken = bool(file_diags) and all(d.status != "ok" for d in file_diags)
+                if all_broken and src not in retrieved_sources:
+                    missed_broken += 1
+        if missed_broken == 0:
+            return round(q_recall, 4)
+        healthy_or_healed_frac = (len(targets) - missed_broken) / len(targets)
+        return round(min(q_recall, healthy_or_healed_frac), 4)
+
+    gold_srcs = [Path(s).name.lower() for s in (getattr(case, "gold_sources", None) or [])]
+    if not gold_srcs:
+        return round(q_recall, 4)
+
+    missed_broken = 0
+    for src in gold_srcs:
+        file_diags = pages_by_source.get(src, [])
+        all_broken = bool(file_diags) and all(d.status != "ok" for d in file_diags)
+        if all_broken and src not in retrieved_sources:
+            missed_broken += 1
+
+    if missed_broken == 0:
+        return round(q_recall, 4)
+    healthy_or_healed_frac = (len(gold_srcs) - missed_broken) / len(gold_srcs)
+    return round(min(q_recall, healthy_or_healed_frac), 4)
+
+
+def create_raster_scanned_pdf(output_path: Path | str, *, width: int = 32, height: int = 16) -> Path:
+    """Programmatically generate a valid minimal image-only (raster/scanned) PDF with zero text layer."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create a tiny monochrome striped image (representing a scanned table)
     raw_pixels = bytearray()
     for y in range(height):
         for x in range(width):

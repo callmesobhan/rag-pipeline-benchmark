@@ -1,26 +1,16 @@
 # Side-by-side RAG comparison config (zero hardcoded secrets)
-# Run with: rageval run --config configs/compare.yaml
+# Default uses tier_0_cpu_deterministic (NO fabricated mock judge scores).
+# Because the demo pipelines below use `adapter: mock`, run with `--allow-mock`:
+#   rageval run --config configs/compare.yaml --allow-mock
+# Replace `adapter: mock` with `pure_rag`, `evidencetrace`, `openai_compat`, or `callable` for real runs.
 
 run_id: demo_compare_v1
+tier: tier_0_cpu_deterministic
 dataset: datasets/starter_medical_physics_and_general.jsonl
 corpus_dir: datasets/corpus
 output_dir: runs
 reference_free: false
 
-# Layer B: Cross-family judge configuration (override via --judge-a / --judge-b)
-# For Colab/Kaggle, point base_url to local Ollama (http://127.0.0.1:11434/v1)
-# or vLLM (http://127.0.0.1:8000/v1) and set OPENAI_API_KEY / HF_TOKEN in env.
-judge_a:
-  kind: mock
-  model: qwen3:32b
-  default_score: 0.88
-
-judge_b:
-  kind: mock
-  model: gemma3:27b
-  default_score: 0.85
-
-# Pipelines to compare side-by-side (swap to `pure_rag`, `evidencetrace`, or `openai_compat`)
 pipelines:
   - name: baseline-mock-rag
     adapter: mock

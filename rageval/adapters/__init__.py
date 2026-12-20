@@ -4,16 +4,21 @@ Repo-specific adapters (e.g., `PureRAGAdapter`, `EvidenceTraceAdapter`) live und
 optional `rageval.adapters.contrib` namespace so `rag-eval-auditor` stays 100% standalone.
 """
 
-from rageval.adapters.base import ADAPTER_REGISTRY, RAGPipelineAdapter, build_adapter, register_adapter
+from rageval.adapters.base import (
+    ADAPTER_REGISTRY,
+    RAGPipelineAdapter,
+    build_adapter,
+    register_adapter,
+)
 from rageval.adapters.generic import GenericCallableAdapter, OpenAICompatRAGAdapter
 from rageval.adapters.mock import MockRAGAdapter
 
 __all__ = [
     "ADAPTER_REGISTRY",
-    "RAGPipelineAdapter",
-    "register_adapter",
-    "build_adapter",
     "GenericCallableAdapter",
-    "OpenAICompatRAGAdapter",
     "MockRAGAdapter",
+    "OpenAICompatRAGAdapter",
+    "RAGPipelineAdapter",
+    "build_adapter",
+    "register_adapter",
 ]

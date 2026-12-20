@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import urllib.request
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from rageval.judges.base import JudgeResponse, JudgeTelemetry, extract_json_object
 
@@ -103,7 +104,7 @@ class OpenAICompatJudgeClient:
 
     @staticmethod
     def _extract_content(raw_resp: dict[str, Any]) -> str:
-        if "choices" in raw_resp and raw_resp["choices"]:
+        if raw_resp.get("choices"):
             msg = raw_resp["choices"][0].get("message") or {}
             return str(msg.get("content", ""))
         if "message" in raw_resp and isinstance(raw_resp["message"], dict):

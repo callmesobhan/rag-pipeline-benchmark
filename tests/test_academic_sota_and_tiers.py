@@ -134,11 +134,15 @@ def test_ares_ppi_debiases_optimistic_judge():
     calib_judge = [0.90, 0.85, 0.92, 0.88, 0.91]
     calib_human = [0.75, 0.70, 0.77, 0.73, 0.76]
 
-    est = ppi_calibrated_ci(unlabeled_judge, calib_human, calib_judge)
+    est = ppi_calibrated_ci(unlabeled_judge, calib_human, calib_judge, power_tuned=False)
     assert est.raw_judge_mean == 0.893
     assert est.bias_rectifier == -0.15
     assert abs(est.ppi_estimate - 0.743) < 1e-4
     assert est.ci95_low < est.ppi_estimate < est.ci95_high
+
+    est_pp = ppi_calibrated_ci(unlabeled_judge, calib_human, calib_judge, power_tuned=True)
+    assert 0.0 < est_pp.power_tuning_lambda <= 1.0
+    assert abs(est_pp.ppi_estimate - 0.743) < 0.01
 
 
 def test_position_bias_auditor_detects_order_flipping():
@@ -183,6 +187,7 @@ def test_cli_hardware_and_tier0_offline_run(tmp_path: Path, capsys):
             str(tmp_path),
             "--run-id",
             "tier0_offline",
+            "--allow-mock",
         ]
     )
     assert rc_run == 0

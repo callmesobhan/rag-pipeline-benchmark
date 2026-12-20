@@ -8,4 +8,4 @@ when you want to benchmark those specific external repositories.
 from rageval.adapters.contrib.evidencetrace import EvidenceTraceAdapter
 from rageval.adapters.contrib.pure_rag import PureRAGAdapter
 
-__all__ = ["PureRAGAdapter", "EvidenceTraceAdapter"]
+__all__ = ["EvidenceTraceAdapter", "PureRAGAdapter"]

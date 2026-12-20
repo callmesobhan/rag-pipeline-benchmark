@@ -12,6 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "rag-eval-auditor contributors" }]
 dependencies = [
     "pyyaml>=6.0",
+    "pypdf>=4.0.0",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +27,6 @@ vllm = [
 ]
 adapters = [
     "requests>=2.31.0",
-    "pypdf>=4.0.0",
 ]
 stats = [
     "scipy>=1.11.0",
@@ -34,7 +34,7 @@ stats = [
 ]
 dev = [
     "pytest>=8.0.0",
-    "ruff>=0.6.0",
+    "ruff==0.17.8",
 ]
 
 [project.scripts]
@@ -51,3 +51,7 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003", "RUF012"]

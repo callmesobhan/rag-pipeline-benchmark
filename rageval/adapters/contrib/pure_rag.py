@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sys
@@ -39,10 +40,8 @@ def _parse_pure_rag_citations(raw_citations: list[dict[str, Any]]) -> list[Retri
         scores: dict[str, float] = {}
         for key in ("rerank_score", "rrf_score", "dense_score", "bm25_score", "score"):
             if key in cit and cit[key] is not None:
-                try:
+                with contextlib.suppress(TypeError, ValueError):
                     scores[key] = float(cit[key])
-                except (TypeError, ValueError):
-                    pass
         page_val = cit.get("page") or cit.get("page_number")
         chunks.append(
             RetrievedChunk(

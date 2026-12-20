@@ -35,10 +35,21 @@ def detect_model_family(model_name: str | None) -> str:
 
 
 def check_self_preference(generator_model: str | None, judge_models: list[str]) -> list[str]:
-    """Mandatory Anti-Self-Preference Guard: flag any judge sharing the generator's model family."""
-    gen_family = detect_model_family(generator_model)
-    if gen_family in {"unknown", "mock", "evidencetrace"}:
+    """Mandatory Anti-Self-Preference Guard: flag any judge sharing the generator's model family.
+
+    Also emits a warning when the generator model is undeclared (`unknown`) so self-preference
+    cannot be silently bypassed.
+    """
+    if not judge_models:
         return []
+    gen_family = detect_model_family(generator_model)
+    if gen_family in {"mock", "evidencetrace"}:
+        return []
+    if gen_family == "unknown":
+        return [
+            "ANTI_SELF_PREFERENCE_WARNING: Generator model family is 'unknown'; cannot verify "
+            "cross-family separation against judge(s) " + ", ".join(judge_models) + "."
+        ]
     warnings: list[str] = []
     for judge in judge_models:
         j_family = detect_model_family(judge)
@@ -64,7 +75,7 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, re.DOTALL)
         if not match:
-            raise ValueError(f"No JSON object found in judge response: {cleaned[:120]!r}")
+            raise ValueError(f"No JSON object found in judge response: {cleaned[:120]!r}") from None
         parsed = json.loads(match.group(0))
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected JSON object from judge, got {type(parsed).__name__}")
@@ -79,9 +90,9 @@ class JudgeTelemetry:
     retries: int = 0
 
     @property
-    def judge_parse_success_rate(self) -> float:
+    def judge_parse_success_rate(self) -> float | None:
         if self.total_calls == 0:
-            return 1.0
+            return None
         return round(self.parse_successes / self.total_calls, 4)
 
     def to_dict(self) -> dict[str, Any]:

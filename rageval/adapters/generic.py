@@ -6,8 +6,9 @@ import json
 import os
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from rageval.adapters.base import extract_citation_indices, register_adapter
 from rageval.schemas import ADAPTER_PROTOCOL_VERSION, IngestReport, RAGResponse, RetrievedChunk
@@ -171,7 +172,7 @@ class OpenAICompatRAGAdapter:
         raw = self._post(self.endpoint_url, payload)
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        if "choices" in raw and raw["choices"]:
+        if raw.get("choices"):
             msg = raw["choices"][0].get("message") or {}
             answer = str(msg.get("content", ""))
             raw_chunks = (

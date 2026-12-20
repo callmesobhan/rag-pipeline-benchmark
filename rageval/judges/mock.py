@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from rageval.judges.base import JudgeResponse, JudgeTelemetry, extract_json_object
 
