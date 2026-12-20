@@ -1,0 +1,3 @@
+# Preserve exact LF bytes on frozen datasets and SHA-256 sidecars across Windows, macOS, and Linux
+*.jsonl text eol=lf
+*.sha256 text eol=lf

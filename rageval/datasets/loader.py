@@ -75,9 +75,9 @@ def save_frozen_dataset(cases: list[EvalCase], output_path: Path | str) -> tuple
     """Write evaluation cases as canonical JSONL and emit a sibling `.sha256` hash file."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(json.dumps(case.to_dict(), ensure_ascii=False, sort_keys=True) + "\n" for case in cases)
     digest = compute_file_sha256(out)
     sidecar = out.with_suffix(".sha256")
-    sidecar.write_text(f"{digest}  {out.name}\n", encoding="utf-8")
+    sidecar.write_bytes(f"{digest}  {out.name}\n".encode())
     return out, digest
