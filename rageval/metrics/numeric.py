@@ -211,9 +211,14 @@ class NumericQuantity:
     canonical_range_high: float | None = None
     ambiguous_entity: bool = False
     anaphoric_unresolved: bool = False
+    bound_entities: frozenset[str] = frozenset()
+    attribute_tokens: frozenset[str] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["bound_entities"] = sorted(self.bound_entities)
+        d["attribute_tokens"] = sorted(self.attribute_tokens)
+        return d
 
 
 @dataclass
@@ -296,7 +301,21 @@ def _subject_span_is_anaphoric(clause_prefix: str) -> bool:
     )
 
 
-_SENTENCE_BOUNDARY_RE = re.compile(r"(?<!\d)[.!?](?!\d)|\n")
+_SENTENCE_ABBREVIATIONS: frozenset[str] = frozenset({
+    "al", "et al", "fig", "figs", "eq", "vs", "e.g", "i.e",
+    "p", "pp", "no", "ref", "refs", "approx", "dr", "cf", "ca",
+})
+
+_SENTENCE_ABBR_ALT = "|".join(
+    re.escape(a).replace(r"\ ", r"\s+")
+    for a in sorted(_SENTENCE_ABBREVIATIONS, key=len, reverse=True)
+)
+_SENTENCE_ABBR_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:{_SENTENCE_ABBR_ALT})$",
+    re.IGNORECASE,
+)
+
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)|\n")
 
 _ATTRIBUTE_TOKEN_RE = re.compile(
     r"\b(?:v\d+|d\d+|d2cc|dmax|dmean|mean|median)\b",
@@ -304,14 +323,12 @@ _ATTRIBUTE_TOKEN_RE = re.compile(
 )
 
 
-def _attribute_tokens(ctx: str) -> set[str]:
-    return {m.group(0).lower() for m in _ATTRIBUTE_TOKEN_RE.finditer(ctx)}
+def _attribute_tokens(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _ATTRIBUTE_TOKEN_RE.finditer(text)}
 
 
-def _attributes_compatible(ans_ctx: str, ev_ctx: str) -> bool:
-    """E1: Compatible if either context has no attribute token, or both share at least one."""
-    ans_attrs = _attribute_tokens(ans_ctx)
-    ev_attrs = _attribute_tokens(ev_ctx)
+def _attributes_compatible(ans_attrs: frozenset[str], ev_attrs: frozenset[str]) -> bool:
+    """E1 + E2b: Compatible if either has no attribute token, or both share at least one."""
     if ans_attrs and ev_attrs:
         return bool(ans_attrs & ev_attrs)
     return True
@@ -319,7 +336,9 @@ def _attributes_compatible(ans_ctx: str, ev_ctx: str) -> bool:
 
 def _last_sentence_boundary(text: str, end_pos: int) -> int:
     last_end = 0
-    for m in _SENTENCE_BOUNDARY_RE.finditer(text, 0, end_pos):
+    for m in _SENTENCE_END_RE.finditer(text, 0, end_pos):
+        if m.group(0) == "." and _SENTENCE_ABBR_RE.search(text[: m.start()]):
+            continue
         last_end = m.end()
     return last_end
 
@@ -336,10 +355,16 @@ def _directly_preceding_sentence(text: str, sent_lo: int) -> str | None:
     return text[prev_lo:prev_end]
 
 
-def _extract_clause_context(text: str, start: int, end: int) -> tuple[str, bool, bool]:
-    """Bind a number to the enclosing clause (B2.2); inherit earlier entity ONLY for unambiguous anaphora (C1, D1, E1).
+def _extract_clause_context(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> tuple[str, bool, bool, frozenset[str], frozenset[str]]:
+    """Bind a number to the enclosing clause (B2.2); inherit earlier entity ONLY for unambiguous anaphora (C1, D1, E1, E2).
 
-    Returns `(context_str, ambiguous_entity, anaphoric_unresolved)`.
+    Returns `(context_str, ambiguous_entity, anaphoric_unresolved, bound_entities, attribute_tokens)`.
     """
     lo = 0
     hi = len(text)
@@ -356,18 +381,25 @@ def _extract_clause_context(text: str, start: int, end: int) -> tuple[str, bool,
     ambiguous = False
     unresolved = False
 
-    # C1 + D1 + E1: Inherit earlier entity ONLY if the clause has no lexicon entity
+    # E2b: compute bound_entities and attribute_tokens from full text before truncation
+    own_entities = _canonical_entities(snippet, entity_lexicon)
+    bound_entities: set[str] = set(own_entities)
+    attr_tokens: set[str] = _attribute_tokens(snippet)
+
+    # C1 + D1 + E1 + E2: Inherit earlier entity ONLY if the clause has no lexicon entity
     # and its subject span is purely anaphoric. Check earlier in the same sentence first;
     # if none found, check the directly preceding sentence only (never further back).
-    if not _canonical_entities(ctx):
+    if not own_entities:
         clause_prefix = text[lo:start]
         if _subject_span_is_anaphoric(clause_prefix):
             sent_lo = _last_sentence_boundary(text, start)
             prior_ents: set[str] = set()
             if sent_lo < lo:
                 prior = text[sent_lo:lo].lower()
-                prior_ents = _canonical_entities(prior)
+                prior_ents = _canonical_entities(prior, entity_lexicon)
                 if len(prior_ents) == 1:
+                    bound_entities.update(prior_ents)
+                    attr_tokens.update(_attribute_tokens(prior))
                     prior_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prior)
                     prior_filtered = [t for t in prior_toks if t not in _STOPWORDS and not t.isdigit()]
                     ctx = " ".join(dict.fromkeys((filtered + prior_filtered)[:12]))
@@ -376,8 +408,10 @@ def _extract_clause_context(text: str, start: int, end: int) -> tuple[str, bool,
             if not prior_ents:
                 prev_sent = _directly_preceding_sentence(text, sent_lo)
                 if prev_sent is not None:
-                    prev_ents = _canonical_entities(prev_sent)
+                    prev_ents = _canonical_entities(prev_sent, entity_lexicon)
                     if len(prev_ents) == 1:
+                        bound_entities.update(prev_ents)
+                        attr_tokens.update(_attribute_tokens(prev_sent))
                         prev_toks = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", prev_sent.lower())
                         prev_filtered = [t for t in prev_toks if t not in _STOPWORDS and not t.isdigit()]
                         ctx = " ".join(dict.fromkeys((filtered + prev_filtered)[:12]))
@@ -387,7 +421,7 @@ def _extract_clause_context(text: str, start: int, end: int) -> tuple[str, bool,
                         unresolved = True
                 else:
                     unresolved = True
-    return ctx, ambiguous, unresolved
+    return ctx, ambiguous, unresolved, frozenset(bound_entities), frozenset(attr_tokens)
 
 
 def _detect_prose_comparator(text: str, start: int, explicit_comp: str | None) -> str:
@@ -415,15 +449,9 @@ def _canonical_entities(ctx: str, lexicon: dict[str, set[str]] | None = None) ->
     return groups
 
 
-def _positive_entity_match(
-    ctx_a: str,
-    ctx_b: str,
-    lexicon: dict[str, set[str]] | None = None,
-) -> bool:
-    """B2.3: Require BOTH contexts to have lexicon entities AND intersect."""
-    ea = _canonical_entities(ctx_a, lexicon)
-    eb = _canonical_entities(ctx_b, lexicon)
-    return bool(ea and eb and (ea & eb))
+def _entities_match(a: NumericQuantity, b: NumericQuantity) -> bool:
+    """B2.3 + E2b: Require BOTH quantities to have bound lexicon entities AND intersect."""
+    return bool(a.bound_entities and b.bound_entities and (a.bound_entities & b.bound_entities))
 
 
 def _comparators_compatible(ans_comp: str, gold_comp: str) -> bool:
@@ -439,7 +467,11 @@ def _comparators_compatible(ans_comp: str, gold_comp: str) -> bool:
     return a == g
 
 
-def extract_quantities(text: str) -> list[NumericQuantity]:
+def extract_quantities(
+    text: str,
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> list[NumericQuantity]:
     """Extract all `(value, unit, clause_context, comparator)` tuples, ranges, and clinical stats."""
     if not text:
         return []
@@ -455,7 +487,9 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         unit = match.group("unit")
         c_lo, c_unit, dim = normalize_quantity(lo_val, unit)
         c_hi, _, _ = normalize_quantity(hi_val, unit)
-        ctx, ambig, unres = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+        )
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -470,6 +504,8 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 canonical_range_high=c_hi,
                 ambiguous_entity=ambig,
                 anaphoric_unresolved=unres,
+                bound_entities=bound_ents,
+                attribute_tokens=attrs,
             )
         )
 
@@ -484,7 +520,9 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         except ValueError:
             continue
         c_val, c_unit, dim = normalize_quantity(val, unit)
-        ctx, ambig, unres = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+        )
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -498,6 +536,8 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 comparator=comp,
                 ambiguous_entity=ambig,
                 anaphoric_unresolved=unres,
+                bound_entities=bound_ents,
+                attribute_tokens=attrs,
             )
         )
 
@@ -510,7 +550,9 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
             continue
         val = float(match.group("value"))
         dim = f"stat_{label.split('-')[0]}"
-        ctx, ambig, unres = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+        )
         occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
@@ -524,6 +566,8 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 comparator=comp,
                 ambiguous_entity=ambig,
                 anaphoric_unresolved=unres,
+                bound_entities=bound_ents,
+                attribute_tokens=attrs,
             )
         )
 
@@ -531,7 +575,9 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
         if _overlaps(match.start(), match.end()):
             continue
         val = float(match.group("value"))
-        ctx, ambig, unres = _extract_clause_context(text, match.start(), match.end())
+        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+        )
         found.append(
             NumericQuantity(
                 value=val,
@@ -543,6 +589,8 @@ def extract_quantities(text: str) -> list[NumericQuantity]:
                 raw_text=match.group(0),
                 ambiguous_entity=ambig,
                 anaphoric_unresolved=unres,
+                bound_entities=bound_ents,
+                attribute_tokens=attrs,
             )
         )
 
@@ -587,11 +635,10 @@ def _quantities_match(
     rel_tol: float = 0.01,
     *,
     require_entity_compat: bool = True,
-    entity_lexicon: dict[str, set[str]] | None = None,
 ) -> bool:
     if a.dimension != b.dimension:
         return False
-    if require_entity_compat and not _positive_entity_match(a.entity_context, b.entity_context, entity_lexicon):
+    if require_entity_compat and not _entities_match(a, b):
         return False
     return _values_match(a, b, rel_tol=rel_tol)
 
@@ -602,11 +649,10 @@ def _exact_dose_value_match(
     rel_tol: float = 0.01,
     *,
     require_entity_compat: bool = True,
-    entity_lexicon: dict[str, set[str]] | None = None,
 ) -> bool:
     if a.dimension not in _COMPATIBLE_DOSE_DIMS or b.dimension not in _COMPATIBLE_DOSE_DIMS:
         return False
-    if require_entity_compat and not _positive_entity_match(a.entity_context, b.entity_context, entity_lexicon):
+    if require_entity_compat and not _entities_match(a, b):
         return False
     return _values_match(a, b, rel_tol=rel_tol)
 
@@ -636,7 +682,7 @@ def _evaluate_gold_facts_detailed(
     if not gold_facts:
         return (None, None, None, 0)
 
-    ans_quantities = extract_quantities(answer)
+    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon)
     if not ans_quantities:
         return (0.0, None, 0.0, 0)
 
@@ -656,6 +702,8 @@ def _evaluate_gold_facts_detailed(
             entity_context=fact_ctx,
             raw_text=f"{fact.value} {fact.unit}",
             comparator=fact.comparator,
+            bound_entities=frozenset(_canonical_entities(fact_ctx, entity_lexicon)),
+            attribute_tokens=frozenset(_attribute_tokens(fact_ctx)),
         )
 
         hit = False
@@ -666,7 +714,7 @@ def _evaluate_gold_facts_detailed(
             )
             if not same_dim:
                 continue
-            if not _positive_entity_match(aq.entity_context, fact_q.entity_context, entity_lexicon):
+            if not _entities_match(aq, fact_q):
                 continue
             entity_dim_matched_indices.append(idx)
             if _values_match(aq, fact_q, rel_tol=fact.tolerance) and _comparators_compatible(
@@ -709,8 +757,8 @@ def audit_numeric_fidelity(
         answer, gold_facts or [], entity_lexicon=entity_lexicon
     )
 
-    ans_quantities = extract_quantities(answer)
-    ref_quantities = extract_quantities(reference_answer) if reference_answer else []
+    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon)
+    ref_quantities = extract_quantities(reference_answer, entity_lexicon=entity_lexicon) if reference_answer else []
 
     if not ans_quantities:
         empty_answer_with_expected = (not (answer or "").strip()) and bool(gold_facts or ref_quantities)
@@ -736,22 +784,22 @@ def audit_numeric_fidelity(
 
     evidence_quantities: list[NumericQuantity] = []
     for chunk in evidence_chunks:
-        evidence_quantities.extend(extract_quantities(chunk.text))
+        evidence_quantities.extend(extract_quantities(chunk.text, entity_lexicon=entity_lexicon))
     all_retrieved_quantities: list[NumericQuantity] = []
     for chunk in retrieved_chunks:
-        all_retrieved_quantities.extend(extract_quantities(chunk.text))
+        all_retrieved_quantities.extend(extract_quantities(chunk.text, entity_lexicon=entity_lexicon))
     verification_pool = evidence_quantities + ref_quantities
     broad_pool = verification_pool + all_retrieved_quantities
 
     trap_quantities: list[NumericQuantity] = []
     for trap in refuted_traps or []:
-        trap_quantities.extend(extract_quantities(str(trap)))
+        trap_quantities.extend(extract_quantities(str(trap), entity_lexicon=entity_lexicon))
 
     supported_dims: set[str] = set()
     for q in ans_quantities:
         if any(
-            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            _quantities_match(q, ev, rel_tol=rel_tol)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
             for ev in broad_pool
         ):
             supported_dims.add(q.dimension)
@@ -763,12 +811,12 @@ def audit_numeric_fidelity(
 
     for q in ans_quantities:
         if any(
-            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            _quantities_match(q, ev, rel_tol=rel_tol)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
             for ev in verification_pool
         ) or any(
-            _quantities_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol, entity_lexicon=entity_lexicon)
+            _quantities_match(q, ev, rel_tol=rel_tol)
+            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
             for ev in broad_pool
         ):
             supported += 1
@@ -785,7 +833,7 @@ def audit_numeric_fidelity(
 
         evaluated_count += 1
 
-        # D1.5 + E1 precedence: if value+dimension matches an ambiguous or unresolved anaphoric
+        # D1.5 + E1 + E2b precedence: if value+dimension matches an ambiguous or unresolved anaphoric
         # evidence quantity with a compatible attribute, classify as unverified (never contradicted).
         if any(
             (ev.ambiguous_entity or ev.anaphoric_unresolved)
@@ -794,7 +842,7 @@ def audit_numeric_fidelity(
                 or (ev.dimension in _COMPATIBLE_DOSE_DIMS and q.dimension in _COMPATIBLE_DOSE_DIMS)
             )
             and _values_match(q, ev, rel_tol=rel_tol)
-            and _attributes_compatible(q.entity_context, ev.entity_context)
+            and _attributes_compatible(q.attribute_tokens, ev.attribute_tokens)
             for ev in broad_pool
         ):
             unverified.append(
@@ -813,7 +861,7 @@ def audit_numeric_fidelity(
             ev
             for ev in verification_pool
             if ev.dimension == q.dimension
-            and _positive_entity_match(q.entity_context, ev.entity_context, entity_lexicon)
+            and _entities_match(q, ev)
         ]
         if same_dim_pos:
             best_conflict = min(same_dim_pos, key=lambda ev: abs(ev.canonical_value - q.canonical_value))
