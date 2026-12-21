@@ -127,7 +127,12 @@ def my_rag_query(question: str, *, style="standard", length="balanced", top_k=6,
         "model_info": {"generator": "llama3.3:8b"},
     }
 
-adapter = GenericCallableAdapter("my-custom-rag", query_fn=my_rag_query)
+adapter = GenericCallableAdapter(
+    "my-custom-rag",
+    query_fn=my_rag_query,
+    model_info={"adapter": "callable", "generator": "llama3.3:8b"},
+    pipeline_version="v1.0",  # bump whenever the underlying pipeline changes
+)
 cases, sha = load_dataset("datasets/starter_medical_physics_and_general.jsonl")
 result = BenchmarkRunner(allow_mock=False).run(
     adapters=[adapter], cases=cases, corpus_dir=Path("datasets/corpus"), dataset_sha256=sha
@@ -168,6 +173,7 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 
 - Returning `"retrieved_chunks": []` is treated as a valid zero-hit retrieval (`status="ok"`).
 - Omitting the chunk field entirely raises `AdapterContractError` (`status="error"`); pass `require_chunks=False` only if you intentionally want answer-only evaluation with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
+- Pass `pipeline_version="..."` on `GenericCallableAdapter` and `OpenAICompatRAGAdapter` whenever the underlying pipeline changes: changes in code that a callable only calls, or in the remote service behind an HTTP endpoint, cannot be detected automatically if declarations stay identical.
 
 ---
 
@@ -197,6 +203,7 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
    - passing a live judge into `rageval generate-dataset`;
    - shipping a multi-annotator human meta-evaluation set and written qualitative rubric;
    - Porting to a new domain needs both an entity lexicon (`--entity-lexicon`) and, for non-clinical quantities, a unit lexicon (`--unit-lexicon`). Run `rageval check-lexicon` first.
+   - Number parsing covers the unit lexicon's aliases and magnitudes only; numbers it cannot parse make a gold fact unverifiable, not missed.
 
 ## 🧪 Verification
 

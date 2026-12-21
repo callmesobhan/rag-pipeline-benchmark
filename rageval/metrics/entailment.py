@@ -11,6 +11,8 @@ Backends:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from typing import Any, Protocol, runtime_checkable
@@ -76,11 +78,31 @@ def select_aligned_clause(claim: str, premise: str) -> str:
     return best_clause
 
 
+def _canonical_sha256(obj: Any) -> str | None:
+    if obj is None:
+        return None
+
+    def _norm(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {str(k): _norm(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (set, frozenset)):
+            return sorted(_norm(v) for v in x)
+        if isinstance(x, (list, tuple)):
+            return [_norm(v) for v in x]
+        return x
+
+    payload = json.dumps(_norm(obj), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @runtime_checkable
 class EntailmentBackend(Protocol):
     name: str
 
     def entails(self, claim: str, premise: str) -> bool | None:
+        ...
+
+    def config(self) -> dict[str, Any]:
         ...
 
 
@@ -113,6 +135,12 @@ class LexicalOverlapProxyBackend:
     ) -> None:
         self.overlap_threshold = overlap_threshold
         self.unit_lexicon = unit_lexicon
+
+    def config(self) -> dict[str, Any]:
+        return {
+            "overlap_threshold": self.overlap_threshold,
+            "unit_lexicon_sha256": _canonical_sha256(self.unit_lexicon),
+        }
 
     def entails(self, claim: str, premise: str) -> bool | None:
         claim_clean = strip_citations(claim)
@@ -181,6 +209,12 @@ class NLIEntailmentBackend:
         assert self._entailment_index is not None
         return self._model, self._entailment_index
 
+    def config(self) -> dict[str, Any]:
+        return {
+            "model_name": self.model_name,
+            "threshold": self.threshold,
+        }
+
     def entails(self, claim: str, premise: str) -> bool | None:
         model, entail_idx = self._load()
         scores = model.predict([(strip_citations(premise), strip_citations(claim))])[0]
@@ -204,6 +238,11 @@ class JudgeEntailmentBackend:
         self.judge = judge
         self.name = f"llm_judge:{judge.model}"
         self.parse_failures: int = 0
+
+    def config(self) -> dict[str, Any]:
+        return {
+            "judge_model": self.judge.model,
+        }
 
     def entails(self, claim: str, premise: str) -> bool | None:
         prompt = (

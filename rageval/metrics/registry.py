@@ -48,6 +48,7 @@ METRIC_REGISTRY: dict[str, MetricSpec] = {
     "gold_fact_recall": MetricSpec("gold_fact_recall", "Fact Rec", "gold_facts", "zero", "deterministic_exact", "experimental"),
     "gold_fact_precision": MetricSpec("gold_fact_precision", "Fact Prec", "gold_facts", "exclude", "deterministic_exact", "experimental"),
     "gold_fact_uncovered_count": MetricSpec("gold_fact_uncovered_count", "Fact Uncov", "gold_facts", "exclude", "deterministic_exact", "experimental", higher_is_better=False),
+    "gold_fact_unparsed_count": MetricSpec("gold_fact_unparsed_count", "Fact Unparsed", "gold_facts", "exclude", "deterministic_exact", "experimental", higher_is_better=False),
     "critical_numeric_error_rate": MetricSpec("critical_numeric_error_rate", "Crit Num Err", "gold_facts", "zero", "deterministic_exact", "experimental", higher_is_better=False),
     "numeric_fidelity_rate": MetricSpec("numeric_fidelity_rate", "Num Fid", "answerable", "zero", "deterministic_exact", "experimental"),
     "hard_numeric_contradiction_count": MetricSpec("hard_numeric_contradiction_count", "Num Contr", "all", "zero", "deterministic_exact", "experimental", higher_is_better=False),

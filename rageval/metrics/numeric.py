@@ -196,7 +196,7 @@ def load_entity_lexicon(path: Path | str) -> dict[str, set[str]]:
 
 
 def load_unit_lexicon(path: Path | str) -> dict[str, Any]:
-    """Load an optional extensible unit lexicon YAML file (`units` + `magnitudes`)."""
+    """Load an optional extensible unit lexicon YAML file (`units` + `magnitudes` + `compact_magnitudes`)."""
     import yaml
 
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
@@ -206,16 +206,27 @@ def load_unit_lexicon(path: Path | str) -> dict[str, Any]:
         if not isinstance(spec, dict):
             continue
         aliases = [str(a) for a in (spec.get("aliases") or [])]
-        units[str(canonical_key)] = {
+        entry: dict[str, Any] = {
             "aliases": aliases,
             "dimension": str(spec.get("dimension") or f"unit_{str(canonical_key).lower()}"),
-            "prefix_ok": bool(spec.get("prefix_ok", False)),
         }
+        if "prefix_aliases" in spec and spec.get("prefix_aliases") is not None:
+            entry["prefix_aliases"] = [str(a) for a in spec["prefix_aliases"]]
+        else:
+            entry["prefix_ok"] = bool(spec.get("prefix_ok", False))
+        units[str(canonical_key)] = entry
     magnitudes = {
         str(k).lower(): float(v)
         for k, v in (data.get("magnitudes") or {}).items()
     }
-    return {"units": units, "magnitudes": magnitudes}
+    compact_magnitudes = {
+        str(k): float(v)
+        for k, v in (data.get("compact_magnitudes") or {}).items()
+    }
+    out: dict[str, Any] = {"units": units, "magnitudes": magnitudes}
+    if compact_magnitudes:
+        out["compact_magnitudes"] = compact_magnitudes
+    return out
 
 
 @dataclass
@@ -260,6 +271,7 @@ class NumericAuditResult:
     critical_numeric_error_rate: float | None = None
     gold_fact_unrelated_answer_numbers: int = 0
     gold_fact_uncovered_count: int = 0
+    gold_fact_unparsed_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -301,6 +313,7 @@ def normalize_quantity(
             if not isinstance(spec, dict):
                 continue
             aliases = {str(a).lower() for a in (spec.get("aliases") or [])}
+            aliases.update(str(a).lower() for a in (spec.get("prefix_aliases") or []))
             aliases.add(str(canonical_unit).lower())
             if rem in aliases:
                 dim = str(spec.get("dimension") or f"unit_{str(canonical_unit).lower()}")
@@ -520,8 +533,12 @@ def _extract_custom_unit_quantities(
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
 ) -> list[NumericQuantity]:
-    """G2: Extract quantities matching an optional unit_lexicon (currency + magnitude words).
+    """G2 + H1 + H2: Extract quantities matching an optional unit_lexicon (currency + magnitudes).
 
+    Supports:
+    - per-alias `prefix_aliases` (falling back to `prefix_ok: true` when `prefix_aliases` is absent);
+    - case-sensitive attached `compact_magnitudes` (e.g. `$4.2B`, `4.2bn USD`);
+    - strict no-truncation guard so `$4.2X` extracts nothing instead of `$4`.
     Does not claim spans already occupied by built-in patterns. Numbers followed by a magnitude
     word but no unit alias stay unextracted.
     """
@@ -529,91 +546,127 @@ def _extract_custom_unit_quantities(
     if not units_cfg:
         return []
     mag_map = {str(k).lower(): float(v) for k, v in (unit_lexicon.get("magnitudes") or {}).items()}
+    compact_map = {str(k): float(v) for k, v in (unit_lexicon.get("compact_magnitudes") or {}).items()}
 
-    all_aliases: dict[str, tuple[str, str]] = {}
+    suffix_aliases: dict[str, tuple[str, str]] = {}
     prefix_aliases: dict[str, tuple[str, str]] = {}
     for canonical_key, spec in units_cfg.items():
         if not isinstance(spec, dict):
             continue
         dim = str(spec.get("dimension") or f"unit_{str(canonical_key).lower()}")
-        prefix_ok = bool(spec.get("prefix_ok", False))
         alias_list = list(spec.get("aliases") or [])
         if str(canonical_key).lower() not in {str(a).lower() for a in alias_list}:
             alias_list.append(str(canonical_key))
         for a in alias_list:
             a_low = str(a).lower()
-            if not a_low:
-                continue
-            all_aliases[a_low] = (str(canonical_key), dim)
-            if prefix_ok:
-                prefix_aliases[a_low] = (str(canonical_key), dim)
+            if a_low:
+                suffix_aliases[a_low] = (str(canonical_key), dim)
 
-    if not all_aliases:
+        if "prefix_aliases" in spec and spec.get("prefix_aliases") is not None:
+            for a in spec["prefix_aliases"]:
+                a_low = str(a).lower()
+                if a_low:
+                    prefix_aliases[a_low] = (str(canonical_key), dim)
+        elif bool(spec.get("prefix_ok", False)):
+            for a in alias_list:
+                a_low = str(a).lower()
+                if a_low:
+                    prefix_aliases[a_low] = (str(canonical_key), dim)
+
+    if not suffix_aliases and not prefix_aliases:
         return []
 
     def _overlaps(s: int, e: int) -> bool:
         return any(not (e <= os_ or s >= oe) for os_, oe in occupied_spans)
 
     mag_alt = "|".join(re.escape(m) for m in sorted(mag_map, key=len, reverse=True))
-    mag_group = rf"(?:\s+(?P<mag>{mag_alt})(?![A-Za-z0-9_]))?" if mag_alt else ""
+    cmag_alt = "|".join(re.escape(m) for m in sorted(compact_map, key=len, reverse=True))
 
     extracted: list[NumericQuantity] = []
 
-    # 1. Suffix form: <number> [<magnitude>] <alias>
-    suffix_alt = "|".join(re.escape(a) for a in sorted(all_aliases, key=len, reverse=True))
-    suffix_re = re.compile(
-        rf"(?<![A-Za-z0-9_])"
-        rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
-        rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
-        rf"{mag_group}"
-        rf"\s*(?P<alias>{suffix_alt})"
-        rf"(?![A-Za-z0-9_/])",
-        re.IGNORECASE,
-    )
-    for match in suffix_re.finditer(text):
-        if _overlaps(match.start(), match.end()):
-            continue
-        raw_val = match.group("value").replace(",", "")
-        try:
-            val = float(raw_val)
-        except ValueError:
-            continue
-        mag_tok = match.groupdict().get("mag")
-        mult = mag_map.get(mag_tok.lower(), 1.0) if mag_tok else 1.0
-        alias_key = match.group("alias").lower()
-        canonical_unit, dim = all_aliases[alias_key]
-        comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
-        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
-            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+    # 1. Suffix form: <number>[<compact_mag> | <spaced_mag>] <alias>
+    if suffix_aliases:
+        suffix_alt = "|".join(
+            re.escape(a).replace(r"\ ", r"\s+") for a in sorted(suffix_aliases, key=len, reverse=True)
         )
-        occupied_spans.append((match.start(), match.end()))
-        extracted.append(
-            NumericQuantity(
-                value=val,
-                unit=f"{mag_tok} {match.group('alias')}" if mag_tok else match.group("alias"),
-                canonical_value=val * mult,
-                canonical_unit=canonical_unit,
-                dimension=dim,
-                entity_context=ctx,
-                raw_text=match.group(0).strip(),
-                comparator=comp,
-                ambiguous_entity=ambig,
-                anaphoric_unresolved=unres,
-                bound_entities=bound_ents,
-                attribute_tokens=attrs,
+        suffix_mag_branches: list[str] = []
+        if cmag_alt:
+            suffix_mag_branches.append(rf"(?P<cmag>(?-i:{cmag_alt}))(?![A-Za-z0-9_])\s*")
+        if mag_alt:
+            suffix_mag_branches.append(rf"(?![.,]\d|[A-Za-z])\s+(?P<mag>{mag_alt})(?![A-Za-z0-9_])\s*")
+        suffix_mag_branches.append(r"(?![.,]\d)\s*")
+        suffix_mid = "(?:" + "|".join(suffix_mag_branches) + ")"
+        suffix_re = re.compile(
+            rf"(?<![A-Za-z0-9_])"
+            rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
+            rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
+            rf"{suffix_mid}"
+            rf"(?P<alias>{suffix_alt})"
+            rf"(?![A-Za-z0-9_/])",
+            re.IGNORECASE,
+        )
+        for match in suffix_re.finditer(text):
+            if _overlaps(match.start(), match.end()):
+                continue
+            raw_val = match.group("value").replace(",", "")
+            try:
+                val = float(raw_val)
+            except ValueError:
+                continue
+            gd = match.groupdict()
+            cmag_tok = gd.get("cmag")
+            mag_tok = gd.get("mag")
+            if cmag_tok:
+                mult = compact_map[cmag_tok]
+                mag_label = cmag_tok
+            elif mag_tok:
+                mult = mag_map.get(mag_tok.lower(), 1.0)
+                mag_label = mag_tok
+            else:
+                mult = 1.0
+                mag_label = None
+            alias_key = re.sub(r"\s+", " ", match.group("alias").lower())
+            canonical_unit, dim = suffix_aliases[alias_key]
+            comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
+            ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+                text, match.start(), match.end(), entity_lexicon=entity_lexicon
             )
-        )
+            occupied_spans.append((match.start(), match.end()))
+            extracted.append(
+                NumericQuantity(
+                    value=val,
+                    unit=f"{mag_label} {match.group('alias')}" if mag_label else match.group("alias"),
+                    canonical_value=val * mult,
+                    canonical_unit=canonical_unit,
+                    dimension=dim,
+                    entity_context=ctx,
+                    raw_text=match.group(0).strip(),
+                    comparator=comp,
+                    ambiguous_entity=ambig,
+                    anaphoric_unresolved=unres,
+                    bound_entities=bound_ents,
+                    attribute_tokens=attrs,
+                )
+            )
 
-    # 2. Prefix form (prefix_ok aliases only): <alias> <number> [<magnitude>] or <alias><number> [<magnitude>]
+    # 2. Prefix form (prefix_aliases only): <alias><number>[<compact_mag> | <spaced_mag>]
     if prefix_aliases:
-        prefix_alt = "|".join(re.escape(a) for a in sorted(prefix_aliases, key=len, reverse=True))
+        prefix_alt = "|".join(
+            re.escape(a).replace(r"\ ", r"\s+") for a in sorted(prefix_aliases, key=len, reverse=True)
+        )
+        prefix_tail_branches: list[str] = []
+        if cmag_alt:
+            prefix_tail_branches.append(rf"(?P<cmag>(?-i:{cmag_alt}))(?![A-Za-z0-9_/])")
+        if mag_alt:
+            prefix_tail_branches.append(rf"(?![.,]\d|[A-Za-z])\s+(?P<mag>{mag_alt})(?![A-Za-z0-9_/])")
+        prefix_tail_branches.append(r"(?![.,]\d|[A-Za-z0-9_/])")
+        prefix_tail = "(?:" + "|".join(prefix_tail_branches) + ")"
         prefix_re = re.compile(
             rf"(?<![A-Za-z0-9_])"
             rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
             rf"(?P<alias>{prefix_alt})\s*"
             rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
-            rf"{mag_group}"
-            rf"(?![A-Za-z0-9_/])",
+            rf"{prefix_tail}",
             re.IGNORECASE,
         )
         for match in prefix_re.finditer(text):
@@ -624,9 +677,19 @@ def _extract_custom_unit_quantities(
                 val = float(raw_val)
             except ValueError:
                 continue
-            mag_tok = match.groupdict().get("mag")
-            mult = mag_map.get(mag_tok.lower(), 1.0) if mag_tok else 1.0
-            alias_key = match.group("alias").lower()
+            gd = match.groupdict()
+            cmag_tok = gd.get("cmag")
+            mag_tok = gd.get("mag")
+            if cmag_tok:
+                mult = compact_map[cmag_tok]
+                mag_label = cmag_tok
+            elif mag_tok:
+                mult = mag_map.get(mag_tok.lower(), 1.0)
+                mag_label = mag_tok
+            else:
+                mult = 1.0
+                mag_label = None
+            alias_key = re.sub(r"\s+", " ", match.group("alias").lower())
             canonical_unit, dim = prefix_aliases[alias_key]
             comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
             ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
@@ -636,7 +699,7 @@ def _extract_custom_unit_quantities(
             extracted.append(
                 NumericQuantity(
                     value=val,
-                    unit=f"{mag_tok} {match.group('alias')}" if mag_tok else match.group("alias"),
+                    unit=f"{mag_label} {match.group('alias')}" if mag_label else match.group("alias"),
                     canonical_value=val * mult,
                     canonical_unit=canonical_unit,
                     dimension=dim,
@@ -653,15 +716,15 @@ def _extract_custom_unit_quantities(
     return extracted
 
 
-def extract_quantities(
+def _extract_quantities_with_spans(
     text: str,
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
     unit_lexicon: dict[str, Any] | None = None,
-) -> list[NumericQuantity]:
-    """Extract all `(value, unit, clause_context, comparator)` tuples, ranges, and clinical stats."""
+) -> tuple[list[NumericQuantity], list[tuple[int, int]]]:
+    """Internal helper returning `(quantities, occupied_spans)`."""
     if not text:
-        return []
+        return [], []
     found: list[NumericQuantity] = []
     occupied_spans: list[tuple[int, int]] = []
 
@@ -792,6 +855,21 @@ def extract_quantities(
             )
         )
 
+    return found, occupied_spans
+
+
+def extract_quantities(
+    text: str,
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+    unit_lexicon: dict[str, Any] | None = None,
+) -> list[NumericQuantity]:
+    """Extract all `(value, unit, clause_context, comparator)` tuples, ranges, and clinical stats."""
+    found, _ = _extract_quantities_with_spans(
+        text,
+        entity_lexicon=entity_lexicon,
+        unit_lexicon=unit_lexicon,
+    )
     return found
 
 
@@ -880,10 +958,51 @@ def evaluate_gold_facts(
 
     Returns `(gold_fact_recall, gold_fact_precision, critical_numeric_error_rate)`.
     """
-    recall, precision, crit_rate, _, _ = _evaluate_gold_facts_detailed(
+    recall, precision, crit_rate, _, _, _ = _evaluate_gold_facts_detailed(
         answer, gold_facts, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon
     )
     return (recall, precision, crit_rate)
+
+
+_BRACKET_CIT_RE = re.compile(r"\[[^\[\]]*\]")
+_PAGE_REF_RE = re.compile(r"\bpp?\.\s*\d+(?:\s*[-–—]\s*\d+)?\b", re.IGNORECASE)
+_NUMERIC_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9_])")
+
+
+def _clause_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    lo = 0
+    for m in _CLAUSE_BOUNDARY_RE.finditer(text):
+        if m.start() > lo:
+            spans.append((lo, m.start()))
+        lo = m.end()
+    if lo < len(text):
+        spans.append((lo, len(text)))
+    return spans
+
+
+def _has_unconsumed_numeric_token(
+    text: str,
+    clause_lo: int,
+    clause_hi: int,
+    occupied_spans: list[tuple[int, int]],
+) -> bool:
+    """H3: True iff the clause contains a digit run outside occupied_spans, years 1900-2100, citations, and page refs."""
+    ignored: list[tuple[int, int]] = list(occupied_spans)
+    for m in _BRACKET_CIT_RE.finditer(text, clause_lo, clause_hi):
+        ignored.append((m.start(), m.end()))
+    for m in _PAGE_REF_RE.finditer(text, clause_lo, clause_hi):
+        ignored.append((m.start(), m.end()))
+
+    for m in _NUMERIC_TOKEN_RE.finditer(text, clause_lo, clause_hi):
+        ms, me = m.start(), m.end()
+        if any(not (me <= os_ or ms >= oe) for os_, oe in ignored):
+            continue
+        tok = m.group(0)
+        if re.fullmatch(r"\d{4}", tok) and 1900 <= int(tok) <= 2100:
+            continue
+        return True
+    return False
 
 
 def _evaluate_gold_facts_detailed(
@@ -892,9 +1011,9 @@ def _evaluate_gold_facts_detailed(
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
     unit_lexicon: dict[str, Any] | None = None,
-) -> tuple[float | None, float | None, float | None, int, int]:
+) -> tuple[float | None, float | None, float | None, int, int, int]:
     if not gold_facts:
-        return (None, None, None, 0, 0)
+        return (None, None, None, 0, 0, 0)
 
     covered_facts: list[tuple[GoldFact, NumericQuantity]] = []
     uncovered_count = 0
@@ -924,14 +1043,19 @@ def _evaluate_gold_facts_detailed(
         )
 
     if not covered_facts:
-        return (None, None, None, 0, uncovered_count)
+        return (None, None, None, 0, uncovered_count, 0)
 
-    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
-    if not ans_quantities:
-        return (0.0, None, 0.0, 0, uncovered_count)
+    ans_quantities, occupied_spans = _extract_quantities_with_spans(
+        answer, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon
+    )
+    clauses_with_entities: list[tuple[int, int, set[str]]] = [
+        (lo, hi, _canonical_entities(answer[lo:hi], entity_lexicon))
+        for lo, hi in _clause_spans(answer)
+    ]
 
     matched_facts = 0
     wrong_facts = 0
+    unparsed_count = 0
     used_ans_indices: set[int] = set()
 
     for fact, fact_q in covered_facts:
@@ -958,16 +1082,29 @@ def _evaluate_gold_facts_detailed(
         elif entity_dim_matched_indices:
             wrong_facts += 1
             used_ans_indices.update(entity_dim_matched_indices)
+        else:
+            # H3(c): Check if any clause bound to fact's entity has an unconsumed numeric token
+            has_unparsed = any(
+                bool(c_ents & fact_q.bound_entities)
+                and _has_unconsumed_numeric_token(answer, c_lo, c_hi, occupied_spans)
+                for c_lo, c_hi, c_ents in clauses_with_entities
+            )
+            if has_unparsed:
+                unparsed_count += 1
 
+    verifiable_count = len(covered_facts) - unparsed_count
     unrelated_count = len(ans_quantities) - len(used_ans_indices)
-    recall = round(matched_facts / len(covered_facts), 4)
+    if verifiable_count <= 0:
+        return (None, None, None, unrelated_count, uncovered_count, unparsed_count)
+
+    recall = round(matched_facts / verifiable_count, 4)
     precision = (
         round(matched_facts / (matched_facts + wrong_facts), 4)
         if (matched_facts + wrong_facts) > 0
         else None
     )
-    crit_rate = round(wrong_facts / len(covered_facts), 4)
-    return (recall, precision, crit_rate, unrelated_count, uncovered_count)
+    crit_rate = round(wrong_facts / verifiable_count, 4)
+    return (recall, precision, crit_rate, unrelated_count, uncovered_count, unparsed_count)
 
 
 def audit_numeric_fidelity(
@@ -983,7 +1120,7 @@ def audit_numeric_fidelity(
     rel_tol: float = 0.01,
 ) -> NumericAuditResult:
     """Verify answer quantities with positive entity-binding (B2): supported, contradicted, or unverified."""
-    gf_recall, gf_precision, gf_crit, gf_unrelated, gf_uncovered = _evaluate_gold_facts_detailed(
+    gf_recall, gf_precision, gf_crit, gf_unrelated, gf_uncovered, gf_unparsed = _evaluate_gold_facts_detailed(
         answer, gold_facts or [], entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon
     )
 
@@ -1009,6 +1146,7 @@ def audit_numeric_fidelity(
             critical_numeric_error_rate=gf_crit,
             gold_fact_unrelated_answer_numbers=gf_unrelated,
             gold_fact_uncovered_count=gf_uncovered,
+            gold_fact_unparsed_count=gf_unparsed,
         )
 
     cited_pool: list[RetrievedChunk] = []
@@ -1144,4 +1282,5 @@ def audit_numeric_fidelity(
         critical_numeric_error_rate=gf_crit,
         gold_fact_unrelated_answer_numbers=gf_unrelated,
         gold_fact_uncovered_count=gf_uncovered,
+        gold_fact_unparsed_count=gf_unparsed,
     )

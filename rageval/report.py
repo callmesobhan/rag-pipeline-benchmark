@@ -84,12 +84,14 @@ def render_markdown_report(result: BenchmarkResult) -> str:
     for rw in result.manifest.get("warnings") or []:
         lines.extend([f"> **WARNING:** `{rw}`", ""])
 
+    eb_raw = result.manifest.get("entailment_backend", "lexical_overlap_proxy")
+    eb_display = eb_raw.get("name", "lexical_overlap_proxy") if isinstance(eb_raw, dict) else str(eb_raw)
     lines.extend(
         [
             f"- **Generated (UTC):** `{result.created_at_utc}`",
             f"- **Dataset SHA-256:** `{result.dataset_sha256 or 'unverified'}`",
             f"- **Reference-Free Mode:** `{result.reference_free}`",
-            f"- **Entailment Backend:** `{result.manifest.get('entailment_backend', 'lexical_overlap_proxy')}`",
+            f"- **Entailment Backend:** `{eb_display}`",
             f"- **Contains Mock Components:** `{result.contains_mock}`",
             "",
         ]

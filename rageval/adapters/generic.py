@@ -31,11 +31,13 @@ class GenericCallableAdapter:
         query_fn: Callable[..., RAGResponse | dict[str, Any]],
         ingest_fn: Callable[[Path], IngestReport | dict[str, Any]] | None = None,
         model_info: dict[str, Any] | None = None,
+        pipeline_version: str | None = None,
     ) -> None:
         self.name = name
         self._query_fn = query_fn
         self._ingest_fn = ingest_fn
         self._model_info = dict(model_info or {"adapter": "callable"})
+        self.pipeline_version = pipeline_version
 
     def ingest(self, corpus_dir: Path) -> IngestReport:
         t0 = time.perf_counter()
@@ -111,6 +113,7 @@ class OpenAICompatRAGAdapter:
         ingest_url: str | None = None,
         timeout: float = 120.0,
         require_chunks: bool = True,
+        pipeline_version: str | None = None,
         http_client: Callable[[str, str, dict[str, Any], dict[str, str]], dict[str, Any]] | None = None,
     ) -> None:
         self.name = name
@@ -120,6 +123,7 @@ class OpenAICompatRAGAdapter:
         self.ingest_url = ingest_url
         self.timeout = timeout
         self.require_chunks = require_chunks
+        self.pipeline_version = pipeline_version
         self._http_client = http_client
 
     def _headers(self) -> dict[str, str]:
@@ -181,25 +185,29 @@ class OpenAICompatRAGAdapter:
         if raw.get("choices"):
             msg = raw["choices"][0].get("message") or {}
             answer = str(msg.get("content", ""))
+            # H4: a key whose value is None counts as absent
             chunks_present = (
-                "retrieved_chunks" in msg
-                or "retrieved_chunks" in raw
-                or "citations" in raw
+                msg.get("retrieved_chunks") is not None
+                or raw.get("retrieved_chunks") is not None
+                or raw.get("citations") is not None
             )
-            if "retrieved_chunks" in msg and msg["retrieved_chunks"] is not None:
+            if msg.get("retrieved_chunks") is not None:
                 raw_chunks = msg["retrieved_chunks"]
-            elif "retrieved_chunks" in raw and raw["retrieved_chunks"] is not None:
+            elif raw.get("retrieved_chunks") is not None:
                 raw_chunks = raw["retrieved_chunks"]
-            elif "citations" in raw and raw["citations"] is not None:
+            elif raw.get("citations") is not None:
                 raw_chunks = raw["citations"]
             else:
                 raw_chunks = []
         else:
             answer = str(raw.get("answer", ""))
-            chunks_present = ("retrieved_chunks" in raw) or ("citations" in raw)
-            if "retrieved_chunks" in raw and raw["retrieved_chunks"] is not None:
+            chunks_present = (
+                raw.get("retrieved_chunks") is not None
+                or raw.get("citations") is not None
+            )
+            if raw.get("retrieved_chunks") is not None:
                 raw_chunks = raw["retrieved_chunks"]
-            elif "citations" in raw and raw["citations"] is not None:
+            elif raw.get("citations") is not None:
                 raw_chunks = raw["citations"]
             else:
                 raw_chunks = []

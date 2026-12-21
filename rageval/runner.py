@@ -115,16 +115,82 @@ def _detect_git_sha() -> str | None:
         return None
 
 
+_LEGACY_ADAPTER_SPEC_FIELDS = (
+    "model_info_sha256",
+    "pipeline_version",
+    "callable_code_sha256",
+)
+
+
+def _callable_code_sha256(fn: Any) -> str | None:
+    """H6: Best-effort hash of a callable's bytecode + constants to detect edits to query_fn."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return None
+    h = hashlib.sha256()
+    h.update(code.co_code)
+    h.update(repr(code.co_consts).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _compare_manifest_key(key: str, prev_val: Any, curr_val: Any) -> tuple[bool, list[str]]:
+    """H6/H7: Compare a manifest key with legacy-manifest compatibility.
+
+    Returns `(is_match, upgraded_field_names)`.
+    """
+    if key == "entailment_backend":
+        if isinstance(prev_val, str) and isinstance(curr_val, dict):
+            if prev_val == curr_val.get("name"):
+                return True, ["entailment_backend"]
+            return False, []
+        return prev_val == curr_val, []
+
+    if key == "adapter_specs":
+        if (
+            isinstance(prev_val, list)
+            and isinstance(curr_val, list)
+            and len(prev_val) == len(curr_val)
+            and all(
+                isinstance(a, dict) and isinstance(b, dict)
+                for a, b in zip(prev_val, curr_val, strict=True)
+            )
+        ):
+            upgraded: set[str] = set()
+            for ps, cs in zip(prev_val, curr_val, strict=True):
+                ps_cmp = dict(ps)
+                cs_cmp = dict(cs)
+                for lf in _LEGACY_ADAPTER_SPEC_FIELDS:
+                    if lf not in ps_cmp and lf in cs_cmp:
+                        cs_cmp.pop(lf)
+                        upgraded.add(f"adapter_specs.{lf}")
+                if ps_cmp != cs_cmp:
+                    return False, []
+            return True, sorted(upgraded)
+        return prev_val == curr_val, []
+
+    return prev_val == curr_val, []
+
+
 def _sanitize_adapter_spec(adapter: RAGPipelineAdapter) -> dict[str, Any]:
-    """Capture adapter type and non-secret settings for resume provenance (B6)."""
+    """Capture adapter type, declared model_info hash, pipeline_version, callable hash, and non-secret settings (B6, H6)."""
+    declared_model_info = getattr(adapter, "_model_info", None)
+    if declared_model_info is None:
+        mi = getattr(adapter, "model_info", None)
+        if isinstance(mi, dict):
+            declared_model_info = mi
     spec: dict[str, Any] = {
         "name": adapter.name,
         "type": f"{type(adapter).__module__}.{type(adapter).__qualname__}",
         "protocol_version": getattr(adapter, "protocol_version", "unknown"),
+        "model_info_sha256": _canonical_json_sha256(declared_model_info),
+        "pipeline_version": getattr(adapter, "pipeline_version", None),
     }
+    query_fn = getattr(adapter, "_query_fn", None)
+    if callable(query_fn):
+        spec["callable_code_sha256"] = _callable_code_sha256(query_fn)
     settings: dict[str, Any] = {}
     for k, v in vars(adapter).items():
-        if k.startswith("_") or k in {"name", "protocol_version"}:
+        if k.startswith("_") or k in {"name", "protocol_version", "pipeline_version"}:
             continue
         if any(frag in k.lower() for frag in _SECRET_KEY_FRAGMENTS):
             continue
@@ -389,6 +455,7 @@ class BenchmarkRunner:
             "gold_fact_recall": num_audit.gold_fact_recall,
             "gold_fact_precision": num_audit.gold_fact_precision,
             "gold_fact_uncovered_count": float(num_audit.gold_fact_uncovered_count),
+            "gold_fact_unparsed_count": float(num_audit.gold_fact_unparsed_count),
             "critical_numeric_error_rate": num_audit.critical_numeric_error_rate,
             "numeric_fidelity_rate": num_audit.numeric_fidelity_rate,
             "hard_numeric_contradiction_count": float(num_audit.hard_numeric_contradiction_count),
@@ -560,6 +627,13 @@ class BenchmarkRunner:
                 f"GOLD_FACT_ENTITIES_NOT_IN_LEXICON: {uncovered_fact_count} facts ({', '.join(uncovered_entities)})"
             )
 
+        cfg_fn = getattr(self.entailment_backend, "config", None)
+        backend_cfg = cfg_fn() if callable(cfg_fn) else {}
+        entailment_manifest = {
+            "name": self.entailment_backend.name,
+            "config_sha256": _canonical_json_sha256(backend_cfg),
+        }
+
         cases_fp = _cases_fingerprint(cases)
         manifest: dict[str, Any] = {
             "run_id": rid,
@@ -567,7 +641,7 @@ class BenchmarkRunner:
             "cases_fingerprint": cases_fp,
             "reference_free": self.reference_free,
             "judge_models": self._judge_models(),
-            "entailment_backend": self.entailment_backend.name,
+            "entailment_backend": entailment_manifest,
             "entity_lexicon_sha256": _canonical_json_sha256(self.entity_lexicon),
             "unit_lexicon_sha256": _canonical_json_sha256(self.unit_lexicon),
             "package_version": rageval.__version__,
@@ -602,10 +676,23 @@ class BenchmarkRunner:
         scoring_changed = False
         mixed_provenance = False
         mixed_keys: list[str] = []
+        legacy_fields_upgraded: list[str] = []
         if resume and manifest_path.exists():
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
             prev_contains_mock = bool(prev.get("contains_mock", False))
-            changed_keys = [k for k in compared_keys if prev.get(k) != manifest.get(k)]
+            # H5: carry mixed_provenance, mixed_keys, and manifest_history across EVERY resume
+            prior_manifest_history = list(prev.get("manifest_history") or [])
+            mixed_provenance = bool(prev.get("mixed_provenance", False))
+            mixed_keys = list(prev.get("mixed_keys") or [])
+
+            changed_keys: list[str] = []
+            upgraded_acc: set[str] = set()
+            for key in compared_keys:
+                matched, upgraded = _compare_manifest_key(key, prev.get(key), manifest.get(key))
+                if not matched:
+                    changed_keys.append(key)
+                upgraded_acc.update(upgraded)
+
             if not force_resume:
                 if changed_keys:
                     key = changed_keys[0]
@@ -613,15 +700,20 @@ class BenchmarkRunner:
                         f"Resume provenance mismatch on '{key}': previous={prev.get(key)!r} "
                         f"vs current={manifest.get(key)!r}. Use a new --run-id or pass --force-resume."
                     )
+                if upgraded_acc:
+                    prev_snapshot = {k: v for k, v in prev.items() if k != "manifest_history"}
+                    prior_manifest_history.append(prev_snapshot)
+                    legacy_fields_upgraded = sorted(upgraded_acc)
             else:
-                prior_manifest_history = list(prev.get("manifest_history") or [])
                 prev_snapshot = {k: v for k, v in prev.items() if k != "manifest_history"}
                 prior_manifest_history.append(prev_snapshot)
+                if upgraded_acc:
+                    legacy_fields_upgraded = sorted(upgraded_acc)
                 scoring_changed = any(k in _SCORING_PROVENANCE_KEYS for k in changed_keys)
                 changed_response_keys = [k for k in changed_keys if k in _RESPONSE_PROVENANCE_KEYS]
-                if changed_response_keys or prev.get("mixed_provenance"):
+                if changed_response_keys:
                     mixed_provenance = True
-                    mixed_keys = sorted(set(prev.get("mixed_keys") or []) | set(changed_response_keys))
+                    mixed_keys = sorted(set(mixed_keys) | set(changed_response_keys))
 
         # Layer E: Independent Corpus Ingestion Coverage Gate (never replaced by adapter self-report)
         corpus_audit: CorpusAuditReport | None = None
@@ -731,6 +823,8 @@ class BenchmarkRunner:
         manifest["provenance_unknown_records"] = provenance_unknown_total
         manifest["mixed_provenance"] = mixed_provenance
         manifest["mixed_keys"] = mixed_keys
+        if legacy_fields_upgraded:
+            manifest["legacy_fields_upgraded"] = legacy_fields_upgraded
         if prior_manifest_history:
             manifest["manifest_history"] = prior_manifest_history
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

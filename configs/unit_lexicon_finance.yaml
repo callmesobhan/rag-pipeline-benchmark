@@ -4,13 +4,13 @@
 
 units:
   USD:
-    aliases: [usd, "us$", "$"]
+    prefix_aliases: ["$", "us$", "usd"]
+    aliases: ["usd", "us$", "$", "dollars", "dollar", "us dollars"]
     dimension: currency_usd
-    prefix_ok: true
   EUR:
-    aliases: [eur, "€"]
+    prefix_aliases: ["€", "eur"]
+    aliases: ["eur", "€", "euros", "euro"]
     dimension: currency_eur
-    prefix_ok: true
 
 magnitudes:
   thousand: 1.0e3
@@ -19,3 +19,11 @@ magnitudes:
   billion: 1.0e9
   bn: 1.0e9
   trillion: 1.0e12
+
+compact_magnitudes:
+  B: 1.0e9
+  bn: 1.0e9
+  M: 1.0e6
+  mn: 1.0e6
+  K: 1.0e3
+  k: 1.0e3
