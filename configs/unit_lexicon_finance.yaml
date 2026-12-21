@@ -1,0 +1,21 @@
+# Example unit lexicon for finance / business domains (not loaded by default).
+# Pass via `--unit-lexicon configs/unit_lexicon_finance.yaml` or `unit_lexicon:` in YAML config.
+# Note: numbers followed by a magnitude word without a unit alias (e.g. "4.2 billion") stay unextracted.
+
+units:
+  USD:
+    aliases: [usd, "us$", "$"]
+    dimension: currency_usd
+    prefix_ok: true
+  EUR:
+    aliases: [eur, "€"]
+    dimension: currency_eur
+    prefix_ok: true
+
+magnitudes:
+  thousand: 1.0e3
+  million: 1.0e6
+  mn: 1.0e6
+  billion: 1.0e9
+  bn: 1.0e9
+  trillion: 1.0e12

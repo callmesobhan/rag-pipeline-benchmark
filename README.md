@@ -137,6 +137,44 @@ write_reports(result, Path("runs") / result.run_id)
 
 Optional external-repo adapters live under `rageval.adapters.contrib` (`PureRAGAdapter`, `EvidenceTraceAdapter`) and are never imported unless requested.
 
+### Connecting an HTTP RAG Endpoint
+
+`OpenAICompatRAGAdapter` expects your HTTP RAG endpoint to return its retrieved chunks alongside the generated answer. A plain OpenAI chat-completion response (returning only `choices[0].message.content`) is **not** enough for retrieval or citation metrics and will fail with `AdapterContractError` by default (`require_chunks=True`).
+
+Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0].message.retrieved_chunks`, or via `citations`):
+
+```json
+{
+  "model": "my-rag-generator",
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "Total revenue was 4.2 billion USD in fiscal 2025 [1]."
+      }
+    }
+  ],
+  "retrieved_chunks": [
+    {
+      "rank": 1,
+      "chunk_id": "k1",
+      "source": "10k_2025.pdf",
+      "page": 12,
+      "text": "Total revenue was 4.2 billion USD in fiscal 2025, up 8% from 2024."
+    }
+  ]
+}
+```
+
+- Returning `"retrieved_chunks": []` is treated as a valid zero-hit retrieval (`status="ok"`).
+- Omitting the chunk field entirely raises `AdapterContractError` (`status="error"`); pass `require_chunks=False` only if you intentionally want answer-only evaluation with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
+
+---
+
+## 🚨 Breaking Changes
+
+- **`OpenAICompatRAGAdapter` requires the retrieved-chunks field by default (`require_chunks=True`)**: HTTP responses that omit `message.retrieved_chunks`, `retrieved_chunks`, and `citations` now raise `AdapterContractError` (recorded as `status="error"` by the runner) instead of silently scoring retrieval and citations on an empty chunk list. Pass `require_chunks=False` to opt out with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
+
 ---
 
 ## ⚠️ Honest Limitations, Proxy Disclosure & Known Open Issues
@@ -147,6 +185,7 @@ Optional external-repo adapters live under `rageval.adapters.contrib` (`PureRAGA
    - The support rule ignores comparators: an evidence value of "<4%" supports a claim of "=4%".
    - The contradiction rule ignores attributes: "Rectal V50 was 12%" contradicts "Rectal V70 was 4%".
    - Sentences are split at a period followed by whitespace, except after a fixed abbreviation list (`al`, `fig`, `vs`, `e.g`, `i.e`, `p`, …); other abbreviations can still split a sentence.
+   - Custom unit lexicons (`--unit-lexicon`, see [configs/unit_lexicon_finance.yaml](configs/unit_lexicon_finance.yaml)) extract currency/unit quantities with optional magnitude words (`4.2 billion USD`, `$4.2 billion`); a number followed by a magnitude word with **no** unit stays unextracted.
 4. **Starter dataset size (10 cases)**: `datasets/starter_medical_physics_and_general.jsonl` is a smoke/diagnostic suite, not a powered statistical benchmark. The A/B report automatically flags underpowered comparisons (`min_attainable_p >= 0.05`).
 5. **Holistic judge metrics vs. RAGAS**: `metrics/ragas_bridge.py` issues single-prompt holistic rubric queries (`holistic_*`); it does not invoke the external `ragas` package.
 6. **PPI++ validity & returned flags**: `ppi_calibrated_ci` and `ppi_paired_difference_ci` provide valid 95% CIs for the aggregate mean *only* when the human calibration set is an i.i.d. random sample from the evaluated distribution. The diagnostic flags `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are **returned fields** on `PPICalibratedEstimate`, not printed warnings.
@@ -156,7 +195,8 @@ Optional external-repo adapters live under `rageval.adapters.contrib` (`PureRAGA
    - inter-judge κ on native categorical verdicts instead of the 0.7 continuous threshold;
    - propagating `context_truncated` flags into records and reports;
    - passing a live judge into `rageval generate-dataset`;
-   - shipping a multi-annotator human meta-evaluation set and written qualitative rubric.
+   - shipping a multi-annotator human meta-evaluation set and written qualitative rubric;
+   - Porting to a new domain needs both an entity lexicon (`--entity-lexicon`) and, for non-clinical quantities, a unit lexicon (`--unit-lexicon`). Run `rageval check-lexicon` first.
 
 ## 🧪 Verification
 

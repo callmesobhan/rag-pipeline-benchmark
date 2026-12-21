@@ -105,8 +105,14 @@ class LexicalOverlapProxyBackend:
 
     name = "lexical_overlap_proxy"
 
-    def __init__(self, overlap_threshold: float = 0.45) -> None:
+    def __init__(
+        self,
+        overlap_threshold: float = 0.45,
+        *,
+        unit_lexicon: dict[str, Any] | None = None,
+    ) -> None:
         self.overlap_threshold = overlap_threshold
+        self.unit_lexicon = unit_lexicon
 
     def entails(self, claim: str, premise: str) -> bool | None:
         claim_clean = strip_citations(claim)
@@ -122,9 +128,9 @@ class LexicalOverlapProxyBackend:
         if claim_neg != clause_neg:
             return False
 
-        claim_quantities = extract_quantities(claim_clean)
+        claim_quantities = extract_quantities(claim_clean, unit_lexicon=self.unit_lexicon)
         if claim_quantities:
-            premise_quantities = extract_quantities(premise_clean)
+            premise_quantities = extract_quantities(premise_clean, unit_lexicon=self.unit_lexicon)
             for q in claim_quantities:
                 if not any(
                     _quantities_match(q, pq, require_entity_compat=False)

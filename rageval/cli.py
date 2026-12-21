@@ -31,7 +31,7 @@ from rageval.metrics.entailment import (
     NLIEntailmentBackend,
 )
 from rageval.metrics.ingestion import audit_corpus
-from rageval.metrics.numeric import load_entity_lexicon
+from rageval.metrics.numeric import gold_fact_coverage, load_entity_lexicon, load_unit_lexicon
 from rageval.report import render_markdown_report, write_reports
 from rageval.runner import BenchmarkRunner
 
@@ -88,9 +88,11 @@ def _apply_tier_to_judge_specs(
 def _build_entailment_backend(
     backend_choice: str,
     judge: JudgeClient | DualJudgeConsensus | None,
+    *,
+    unit_lexicon: dict[str, Any] | None = None,
 ) -> EntailmentBackend:
     if backend_choice == "lexical":
-        return LexicalOverlapProxyBackend()
+        return LexicalOverlapProxyBackend(unit_lexicon=unit_lexicon)
     if backend_choice == "nli":
         return NLIEntailmentBackend()
     if backend_choice == "judge":
@@ -132,8 +134,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         DualJudgeConsensus(judge_a, judge_b) if judge_a and judge_b else judge_a
     )
 
+    unit_lexicon_path = args.unit_lexicon or cfg.get("unit_lexicon")
+    unit_lexicon = load_unit_lexicon(unit_lexicon_path) if unit_lexicon_path else None
+
     entailment_choice = args.entailment_backend or cfg.get("entailment_backend", "lexical")
-    entailment_backend = _build_entailment_backend(entailment_choice, judge)
+    entailment_backend = _build_entailment_backend(entailment_choice, judge, unit_lexicon=unit_lexicon)
 
     lexicon_path = args.entity_lexicon or cfg.get("entity_lexicon")
     entity_lexicon = load_entity_lexicon(lexicon_path) if lexicon_path else None
@@ -144,6 +149,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         judge=judge,
         entailment_backend=entailment_backend,
         entity_lexicon=entity_lexicon,
+        unit_lexicon=unit_lexicon,
         reference_free=bool(args.reference_free or cfg.get("reference_free", False)),
         allow_mock=bool(args.allow_mock),
     )
@@ -191,6 +197,20 @@ def _cmd_generate_dataset(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_lexicon(args: argparse.Namespace) -> int:
+    cases, _ = load_dataset(Path(args.dataset), strict_hash=False)
+    entity_lexicon = load_entity_lexicon(args.entity_lexicon) if args.entity_lexicon else None
+    all_facts = [f for c in cases for f in c.gold_facts]
+    uncovered = gold_fact_coverage(all_facts, entity_lexicon=entity_lexicon)
+    if uncovered:
+        print(
+            f"Uncovered gold-fact entities ({len(uncovered)}): {', '.join(uncovered)}"
+        )
+        return 1
+    print(f"OK: all {len(all_facts)} gold facts across {len(cases)} cases are covered by the entity lexicon.")
+    return 0
+
+
 def _cmd_profiles(_: argparse.Namespace) -> int:
     payload = {
         "local_offline_tiers": {k: v.to_dict() for k, v in LOCAL_TIERS.items()},
@@ -225,6 +245,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional YAML file defining domain entity groups for Layer C numeric binding.",
     )
+    p_run.add_argument(
+        "--unit-lexicon",
+        default=None,
+        help="Optional YAML file defining custom units (e.g. currencies) and magnitude words for numeric/citation checks.",
+    )
     p_run.add_argument("--dataset", default=None, help="Override dataset JSONL path.")
     p_run.add_argument("--corpus", default=None, help="Override corpus directory path.")
     p_run.add_argument("--output-dir", default=None, help="Override runs output directory.")
@@ -256,6 +281,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--output", required=True, help="Output JSONL path.")
     p_gen.add_argument("--max-cases", type=int, default=10, help="Maximum synthetic cases.")
     p_gen.set_defaults(func=_cmd_generate_dataset)
+
+    p_check = sub.add_parser(
+        "check-lexicon",
+        help="Check whether all gold_facts entities in a dataset are covered by the entity lexicon.",
+    )
+    p_check.add_argument("--dataset", required=True, help="Path to dataset JSONL file.")
+    p_check.add_argument(
+        "--entity-lexicon",
+        default=None,
+        help="Optional YAML entity lexicon (defaults to built-in medical lexicon).",
+    )
+    p_check.set_defaults(func=_cmd_check_lexicon)
 
     p_prof = sub.add_parser("profiles", help="Print local offline tiers and optional Colab/Kaggle profiles.")
     p_prof.set_defaults(func=_cmd_profiles)

@@ -27,7 +27,9 @@ from rageval.metrics.numeric import (
     audit_numeric_fidelity,
     evaluate_gold_facts,
     extract_quantities,
+    gold_fact_coverage,
     load_entity_lexicon,
+    load_unit_lexicon,
     normalize_quantity,
 )
 from rageval.metrics.ragchecker import (
@@ -68,8 +70,10 @@ __all__ = [
     "evaluate_style_calibration",
     "extract_quantities",
     "get_metric_spec",
+    "gold_fact_coverage",
     "is_abstention",
     "load_entity_lexicon",
+    "load_unit_lexicon",
     "metric_applies",
     "normalize_quantity",
 ]

@@ -72,6 +72,18 @@ def render_markdown_report(result: BenchmarkResult) -> str:
             ]
         )
 
+    if result.manifest.get("mixed_provenance"):
+        mixed_keys = ", ".join(result.manifest.get("mixed_keys") or [])
+        lines.extend(
+            [
+                f"> **WARNING: MIXED PROVENANCE** — Forced resume combined records across changed response settings ({mixed_keys}).",
+                "",
+            ]
+        )
+
+    for rw in result.manifest.get("warnings") or []:
+        lines.extend([f"> **WARNING:** `{rw}`", ""])
+
     lines.extend(
         [
             f"- **Generated (UTC):** `{result.created_at_utc}`",
@@ -179,6 +191,15 @@ def render_html_report(result: BenchmarkResult) -> str:
         if result.contains_mock
         else ""
     )
+    header_warning_banners = ""
+    if result.manifest.get("mixed_provenance"):
+        mk = html.escape(", ".join(result.manifest.get("mixed_keys") or []))
+        header_warning_banners += (
+            f'<div class="mock-banner">MIXED PROVENANCE — Forced resume combined records across '
+            f"changed response settings ({mk}).</div>"
+        )
+    for rw in result.manifest.get("warnings") or []:
+        header_warning_banners += f'<div class="mock-banner">{html.escape(str(rw))}</div>'
 
     rows_html: list[str] = []
     for name, summary in result.pipeline_summaries.items():
@@ -259,6 +280,7 @@ def render_html_report(result: BenchmarkResult) -> str:
 </head>
 <body>
   {mock_banner}
+  {header_warning_banners}
   <h1>{html.escape(title_prefix)}rag-pipeline-benchmark Report — {html.escape(result.run_id)}</h1>
   <div class="meta">
     UTC: <code>{html.escape(result.created_at_utc)}</code> |

@@ -14,6 +14,10 @@ from rageval.adapters.base import extract_citation_indices, register_adapter
 from rageval.schemas import ADAPTER_PROTOCOL_VERSION, IngestReport, RAGResponse, RetrievedChunk
 
 
+class AdapterContractError(ValueError):
+    """Raised when an HTTP/external RAG adapter violates the expected response contract."""
+
+
 @register_adapter("callable")
 class GenericCallableAdapter:
     """Wrap any Python function `query_fn(question, **kwargs) -> RAGResponse | dict` in <10 lines."""
@@ -106,6 +110,7 @@ class OpenAICompatRAGAdapter:
         api_key_env: str = "OPENAI_API_KEY",
         ingest_url: str | None = None,
         timeout: float = 120.0,
+        require_chunks: bool = True,
         http_client: Callable[[str, str, dict[str, Any], dict[str, str]], dict[str, Any]] | None = None,
     ) -> None:
         self.name = name
@@ -114,6 +119,7 @@ class OpenAICompatRAGAdapter:
         self.api_key_env = api_key_env
         self.ingest_url = ingest_url
         self.timeout = timeout
+        self.require_chunks = require_chunks
         self._http_client = http_client
 
     def _headers(self) -> dict[str, str]:
@@ -175,15 +181,42 @@ class OpenAICompatRAGAdapter:
         if raw.get("choices"):
             msg = raw["choices"][0].get("message") or {}
             answer = str(msg.get("content", ""))
-            raw_chunks = (
-                msg.get("retrieved_chunks")
-                or raw.get("retrieved_chunks")
-                or raw.get("citations")
-                or []
+            chunks_present = (
+                "retrieved_chunks" in msg
+                or "retrieved_chunks" in raw
+                or "citations" in raw
             )
+            if "retrieved_chunks" in msg and msg["retrieved_chunks"] is not None:
+                raw_chunks = msg["retrieved_chunks"]
+            elif "retrieved_chunks" in raw and raw["retrieved_chunks"] is not None:
+                raw_chunks = raw["retrieved_chunks"]
+            elif "citations" in raw and raw["citations"] is not None:
+                raw_chunks = raw["citations"]
+            else:
+                raw_chunks = []
         else:
             answer = str(raw.get("answer", ""))
-            raw_chunks = raw.get("retrieved_chunks") or raw.get("citations") or []
+            chunks_present = ("retrieved_chunks" in raw) or ("citations" in raw)
+            if "retrieved_chunks" in raw and raw["retrieved_chunks"] is not None:
+                raw_chunks = raw["retrieved_chunks"]
+            elif "citations" in raw and raw["citations"] is not None:
+                raw_chunks = raw["citations"]
+            else:
+                raw_chunks = []
+
+        model_info: dict[str, Any] = {
+            "generator": raw.get("model", self.model),
+            "adapter": "openai_compat",
+        }
+        if not chunks_present:
+            if self.require_chunks:
+                raise AdapterContractError(
+                    "HTTP RAG response is missing the chunk field. Expected "
+                    "'retrieved_chunks: [{rank, chunk_id, source, page, text}]' "
+                    "(or 'message.retrieved_chunks' / 'citations'). "
+                    "Pass require_chunks=False to opt out."
+                )
+            model_info["adapter_warnings"] = ["NO_RETRIEVED_CHUNKS_RETURNED"]
 
         chunks = [RetrievedChunk.from_dict(c) for c in raw_chunks]
         return RAGResponse(
@@ -192,5 +225,5 @@ class OpenAICompatRAGAdapter:
             citations_used=extract_citation_indices(answer),
             counter_evidence=raw.get("counter_evidence"),
             latency_ms={"total_ms": total_ms},
-            model_info={"generator": raw.get("model", self.model), "adapter": "openai_compat"},
+            model_info=model_info,
         )

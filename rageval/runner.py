@@ -30,7 +30,11 @@ from rageval.metrics.ingestion import (
     compute_per_question_effective_recall,
 )
 from rageval.metrics.ir import compute_ir_metrics
-from rageval.metrics.numeric import audit_numeric_fidelity
+from rageval.metrics.numeric import (
+    _canonical_entities,
+    audit_numeric_fidelity,
+    gold_fact_coverage,
+)
 from rageval.metrics.ragas_bridge import SYSTEM_PROMPT as JUDGE_SYSTEM_PROMPT
 from rageval.metrics.ragas_bridge import compute_ragas_metrics
 from rageval.metrics.ragchecker import audit_claim_diagnostics
@@ -40,6 +44,49 @@ from rageval.schemas import EvalCase, EvalRecord, IngestReport, RAGResponse
 from rageval.stats import PairwiseMetricComparison, compare_two_pipelines, summarize_latency
 
 _SECRET_KEY_FRAGMENTS = ("key", "token", "secret", "password", "auth")
+
+_SCORING_PROVENANCE_KEYS = (
+    "entity_lexicon_sha256",
+    "unit_lexicon_sha256",
+    "entailment_backend",
+    "reference_free",
+    "judge_models",
+)
+
+_RESPONSE_PROVENANCE_KEYS = (
+    "dataset_sha256",
+    "cases_fingerprint",
+    "adapter_specs",
+    "git_sha",
+    "package_version",
+    "prompt_template_hashes",
+)
+
+
+def _canonical_json_sha256(obj: Any) -> str | None:
+    """Return SHA-256 of canonical JSON (sorted dict keys, sorted sets), or None if absent."""
+    if obj is None:
+        return None
+
+    def _normalize(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {str(k): _normalize(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(x, (set, frozenset)):
+            return sorted(_normalize(v) for v in x)
+        if isinstance(x, (list, tuple)):
+            return [_normalize(v) for v in x]
+        return x
+
+    payload = json.dumps(_normalize(obj), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _write_checkpoint_records(records_path: Path, records: list[EvalRecord]) -> None:
+    records_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(records_path, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+        f.flush()
 
 
 def _slugify(name: str) -> str:
@@ -168,6 +215,8 @@ class BenchmarkResult:
             "dataset_sha256": self.dataset_sha256,
             "reference_free": self.reference_free,
             "contains_mock": self.contains_mock,
+            "mixed_provenance": bool(self.manifest.get("mixed_provenance", False)),
+            "mixed_keys": list(self.manifest.get("mixed_keys") or []),
             "manifest": self.manifest,
             "corpus_audit": self.corpus_audit.to_dict() if self.corpus_audit else None,
             "pipeline_summaries": {k: v.to_dict() for k, v in self.pipeline_summaries.items()},
@@ -186,14 +235,18 @@ class BenchmarkRunner:
         judge: JudgeClient | DualJudgeConsensus | None = None,
         entailment_backend: EntailmentBackend | None = None,
         entity_lexicon: dict[str, set[str]] | None = None,
+        unit_lexicon: dict[str, Any] | None = None,
         reference_free: bool = False,
         seed: int = 42,
         allow_mock: bool = False,  # B8.1: Library default refuses mock components
     ) -> None:
         self.output_root = Path(output_root)
         self.judge = judge
-        self.entailment_backend = entailment_backend or LexicalOverlapProxyBackend()
         self.entity_lexicon = entity_lexicon
+        self.unit_lexicon = unit_lexicon
+        self.entailment_backend = entailment_backend or LexicalOverlapProxyBackend(
+            unit_lexicon=unit_lexicon
+        )
         self.reference_free = reference_free
         self.seed = seed
         self.allow_mock = allow_mock
@@ -241,51 +294,20 @@ class BenchmarkRunner:
             "telemetry": self.judge.telemetry.to_dict(),
         }
 
-    def evaluate_case(
+    def _score_response(
         self,
         *,
         run_id: str,
-        adapter: RAGPipelineAdapter,
+        pipeline_name: str,
         case: EvalCase,
+        response: RAGResponse,
         corpus_audit: CorpusAuditReport | None,
         ingestion_coverage_pct: float,
+        is_mock: bool,
+        provenance_unknown: bool = False,
+        rescored_at: str | None = None,
     ) -> EvalRecord:
         is_answerable = not (case.track == "negative_rejection" or case.metadata.get("unanswerable") is True)
-        try:
-            response = adapter.query(
-                case.question,
-                style=case.style,
-                length=case.length,
-                top_k=case.top_k,
-                check_counter_evidence=case.check_counter_evidence,
-            )
-        except Exception as exc:
-            # B5: Fill every applicable missing_policy=="zero" non-count non-judge metric with its worst value
-            error_metrics: dict[str, float | None] = {}
-            for m_name, spec in METRIC_REGISTRY.items():
-                if (
-                    spec.missing_policy == "zero"
-                    and metric_applies(spec, case)
-                    and not m_name.endswith("_count")
-                    and spec.backend_kind != "llm_judge"
-                ):
-                    error_metrics[m_name] = 0.0 if spec.higher_is_better else 1.0
-                else:
-                    error_metrics[m_name] = None
-            return EvalRecord(
-                run_id=run_id,
-                pipeline_name=adapter.name,
-                case_id=case.case_id,
-                track=case.track,
-                question=case.question,
-                response=RAGResponse(answer="", model_info={"adapter_error": type(exc).__name__}),
-                metrics=error_metrics,
-                diagnostics={"error_type": type(exc).__name__, "error_message": str(exc)},
-                warnings=[f"ADAPTER_ERROR: {type(exc).__name__}: {exc}"],
-                status="error",
-                error=f"{type(exc).__name__}: {exc}",
-                is_mock=self._is_mock_record(adapter),
-            )
 
         # Layer A: IR + Holistic Judge Metrics
         ir_metrics = compute_ir_metrics(response.retrieved_chunks, case)
@@ -296,6 +318,8 @@ class BenchmarkRunner:
         # Layer B: Anti-Self-Preference Guard
         gen_model = str(response.model_info.get("generator") or "unknown")
         warnings = check_self_preference(gen_model, self._judge_models())
+        for aw in response.model_info.get("adapter_warnings") or []:
+            warnings.append(str(aw))
 
         # Layer C: Entity-Bound Numeric, Unit, & Gold-Fact Verifier
         cf_trap = case.metadata.get("counterfactual_trap")
@@ -307,6 +331,7 @@ class BenchmarkRunner:
             refuted_traps=[str(cf_trap)] if cf_trap else None,
             gold_facts=case.gold_facts,
             entity_lexicon=self.entity_lexicon,
+            unit_lexicon=self.unit_lexicon,
         )
 
         # Layer D: Per-Sentence Citation Attribution Auditor (with pluggable EntailmentBackend)
@@ -363,6 +388,7 @@ class BenchmarkRunner:
             **judge_metrics,
             "gold_fact_recall": num_audit.gold_fact_recall,
             "gold_fact_precision": num_audit.gold_fact_precision,
+            "gold_fact_uncovered_count": float(num_audit.gold_fact_uncovered_count),
             "critical_numeric_error_rate": num_audit.critical_numeric_error_rate,
             "numeric_fidelity_rate": num_audit.numeric_fidelity_rate,
             "hard_numeric_contradiction_count": float(num_audit.hard_numeric_contradiction_count),
@@ -391,7 +417,7 @@ class BenchmarkRunner:
             "retrieval_noise_ratio": rgb_audit.retrieval_noise_ratio,
         }
 
-        diagnostics = {
+        diagnostics: dict[str, Any] = {
             "entailment_backend": self.entailment_backend.name,
             "numeric": num_audit.to_dict(),
             "citations": cit_audit.to_dict(),
@@ -400,10 +426,12 @@ class BenchmarkRunner:
             "claim_proxy": rc_audit.to_dict(),
             "rgb": rgb_audit.to_dict(),
         }
+        if rescored_at is not None:
+            diagnostics["rescored_at"] = rescored_at
 
         return EvalRecord(
             run_id=run_id,
-            pipeline_name=adapter.name,
+            pipeline_name=pipeline_name,
             case_id=case.case_id,
             track=case.track,
             question=case.question,
@@ -412,6 +440,62 @@ class BenchmarkRunner:
             diagnostics=diagnostics,
             warnings=warnings,
             status="ok",
+            is_mock=is_mock,
+            provenance_unknown=provenance_unknown,
+        )
+
+    def evaluate_case(
+        self,
+        *,
+        run_id: str,
+        adapter: RAGPipelineAdapter,
+        case: EvalCase,
+        corpus_audit: CorpusAuditReport | None,
+        ingestion_coverage_pct: float,
+    ) -> EvalRecord:
+        try:
+            response = adapter.query(
+                case.question,
+                style=case.style,
+                length=case.length,
+                top_k=case.top_k,
+                check_counter_evidence=case.check_counter_evidence,
+            )
+        except Exception as exc:
+            # B5: Fill every applicable missing_policy=="zero" non-count non-judge metric with its worst value
+            error_metrics: dict[str, float | None] = {}
+            for m_name, spec in METRIC_REGISTRY.items():
+                if (
+                    spec.missing_policy == "zero"
+                    and metric_applies(spec, case)
+                    and not m_name.endswith("_count")
+                    and spec.backend_kind != "llm_judge"
+                ):
+                    error_metrics[m_name] = 0.0 if spec.higher_is_better else 1.0
+                else:
+                    error_metrics[m_name] = None
+            return EvalRecord(
+                run_id=run_id,
+                pipeline_name=adapter.name,
+                case_id=case.case_id,
+                track=case.track,
+                question=case.question,
+                response=RAGResponse(answer="", model_info={"adapter_error": type(exc).__name__}),
+                metrics=error_metrics,
+                diagnostics={"error_type": type(exc).__name__, "error_message": str(exc)},
+                warnings=[f"ADAPTER_ERROR: {type(exc).__name__}: {exc}"],
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+                is_mock=self._is_mock_record(adapter),
+            )
+
+        return self._score_response(
+            run_id=run_id,
+            pipeline_name=adapter.name,
+            case=case,
+            response=response,
+            corpus_audit=corpus_audit,
+            ingestion_coverage_pct=ingestion_coverage_pct,
             is_mock=self._is_mock_record(adapter, response),
         )
 
@@ -462,6 +546,20 @@ class BenchmarkRunner:
 
         run_dir.mkdir(parents=True, exist_ok=True)
 
+        # G1: Check gold-fact entity lexicon coverage before running the first case
+        all_gold_facts = [f for c in cases for f in c.gold_facts]
+        uncovered_entities = gold_fact_coverage(all_gold_facts, entity_lexicon=self.entity_lexicon)
+        uncovered_fact_count = sum(
+            1
+            for f in all_gold_facts
+            if not _canonical_entities(f"{f.entity} {f.attribute}".lower(), self.entity_lexicon)
+        )
+        run_warnings: list[str] = []
+        if uncovered_fact_count > 0:
+            run_warnings.append(
+                f"GOLD_FACT_ENTITIES_NOT_IN_LEXICON: {uncovered_fact_count} facts ({', '.join(uncovered_entities)})"
+            )
+
         cases_fp = _cases_fingerprint(cases)
         manifest: dict[str, Any] = {
             "run_id": rid,
@@ -470,6 +568,8 @@ class BenchmarkRunner:
             "reference_free": self.reference_free,
             "judge_models": self._judge_models(),
             "entailment_backend": self.entailment_backend.name,
+            "entity_lexicon_sha256": _canonical_json_sha256(self.entity_lexicon),
+            "unit_lexicon_sha256": _canonical_json_sha256(self.unit_lexicon),
             "package_version": rageval.__version__,
             "git_sha": _detect_git_sha(),
             "adapter_specs": [_sanitize_adapter_spec(a) for a in adapters],
@@ -477,6 +577,7 @@ class BenchmarkRunner:
             "pipelines": [a.name for a in adapters],
             "seed": self.seed,
             "contains_mock": current_is_mock,
+            "warnings": run_warnings,
             "os": platform.system(),
             "python": platform.python_version(),
         }
@@ -488,6 +589,8 @@ class BenchmarkRunner:
             "judge_models",
             "reference_free",
             "entailment_backend",
+            "entity_lexicon_sha256",
+            "unit_lexicon_sha256",
             "package_version",
             "git_sha",
             "adapter_specs",
@@ -496,20 +599,29 @@ class BenchmarkRunner:
         )
         prior_manifest_history: list[dict[str, Any]] = []
         prev_contains_mock = False
+        scoring_changed = False
+        mixed_provenance = False
+        mixed_keys: list[str] = []
         if resume and manifest_path.exists():
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
             prev_contains_mock = bool(prev.get("contains_mock", False))
+            changed_keys = [k for k in compared_keys if prev.get(k) != manifest.get(k)]
             if not force_resume:
-                for key in compared_keys:
-                    if prev.get(key) != manifest.get(key):
-                        raise ValueError(
-                            f"Resume provenance mismatch on '{key}': previous={prev.get(key)!r} "
-                            f"vs current={manifest.get(key)!r}. Use a new --run-id or pass --force-resume."
-                        )
+                if changed_keys:
+                    key = changed_keys[0]
+                    raise ValueError(
+                        f"Resume provenance mismatch on '{key}': previous={prev.get(key)!r} "
+                        f"vs current={manifest.get(key)!r}. Use a new --run-id or pass --force-resume."
+                    )
             else:
                 prior_manifest_history = list(prev.get("manifest_history") or [])
                 prev_snapshot = {k: v for k, v in prev.items() if k != "manifest_history"}
                 prior_manifest_history.append(prev_snapshot)
+                scoring_changed = any(k in _SCORING_PROVENANCE_KEYS for k in changed_keys)
+                changed_response_keys = [k for k in changed_keys if k in _RESPONSE_PROVENANCE_KEYS]
+                if changed_response_keys or prev.get("mixed_provenance"):
+                    mixed_provenance = True
+                    mixed_keys = sorted(set(prev.get("mixed_keys") or []) | set(changed_response_keys))
 
         # Layer E: Independent Corpus Ingestion Coverage Gate (never replaced by adapter self-report)
         corpus_audit: CorpusAuditReport | None = None
@@ -517,6 +629,7 @@ class BenchmarkRunner:
             corpus_audit = audit_corpus(corpus_dir)
         independent_coverage_pct = corpus_audit.ingestion_coverage_pct if corpus_audit is not None else 1.0
 
+        cases_by_id = {c.case_id: c for c in cases}
         records_by_pipeline: dict[str, list[EvalRecord]] = {}
         pipeline_summaries: dict[str, PipelineSummary] = {}
 
@@ -531,6 +644,31 @@ class BenchmarkRunner:
                     f"Cannot resume non-mock pipeline '{adapter.name}' over mock checkpoint records "
                     "without --force-resume (mock laundering guard)."
                 )
+
+            # G3: On forced resume with changed scoring settings, re-score reused records from stored responses
+            if scoring_changed and existing_records:
+                rescored_ts = datetime.now(timezone.utc).isoformat()
+                rescored_existing: list[EvalRecord] = []
+                for old_rec in existing_records:
+                    case_obj = cases_by_id.get(old_rec.case_id)
+                    if case_obj is not None and old_rec.status == "ok":
+                        rescored_existing.append(
+                            self._score_response(
+                                run_id=rid,
+                                pipeline_name=old_rec.pipeline_name,
+                                case=case_obj,
+                                response=old_rec.response,
+                                corpus_audit=corpus_audit,
+                                ingestion_coverage_pct=independent_coverage_pct,
+                                is_mock=old_rec.is_mock or self._is_mock_record(adapter, old_rec.response),
+                                provenance_unknown=old_rec.provenance_unknown,
+                                rescored_at=rescored_ts,
+                            )
+                        )
+                    else:
+                        rescored_existing.append(old_rec)
+                existing_records = rescored_existing
+                _write_checkpoint_records(records_path, existing_records)
 
             ingest_rep: IngestReport | None = None
             if ingest_corpus and corpus_dir is not None:
@@ -591,6 +729,8 @@ class BenchmarkRunner:
         )
         manifest["contains_mock"] = contains_mock
         manifest["provenance_unknown_records"] = provenance_unknown_total
+        manifest["mixed_provenance"] = mixed_provenance
+        manifest["mixed_keys"] = mixed_keys
         if prior_manifest_history:
             manifest["manifest_history"] = prior_manifest_history
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

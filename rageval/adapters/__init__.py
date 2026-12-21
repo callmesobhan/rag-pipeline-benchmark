@@ -10,11 +10,16 @@ from rageval.adapters.base import (
     build_adapter,
     register_adapter,
 )
-from rageval.adapters.generic import GenericCallableAdapter, OpenAICompatRAGAdapter
+from rageval.adapters.generic import (
+    AdapterContractError,
+    GenericCallableAdapter,
+    OpenAICompatRAGAdapter,
+)
 from rageval.adapters.mock import MockRAGAdapter
 
 __all__ = [
     "ADAPTER_REGISTRY",
+    "AdapterContractError",
     "GenericCallableAdapter",
     "MockRAGAdapter",
     "OpenAICompatRAGAdapter",

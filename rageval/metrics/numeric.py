@@ -195,6 +195,29 @@ def load_entity_lexicon(path: Path | str) -> dict[str, set[str]]:
     return {str(k).lower(): {str(t).lower() for t in v} for k, v in raw.items() if isinstance(v, list)}
 
 
+def load_unit_lexicon(path: Path | str) -> dict[str, Any]:
+    """Load an optional extensible unit lexicon YAML file (`units` + `magnitudes`)."""
+    import yaml
+
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    units_raw = data.get("units") or {}
+    units: dict[str, dict[str, Any]] = {}
+    for canonical_key, spec in units_raw.items():
+        if not isinstance(spec, dict):
+            continue
+        aliases = [str(a) for a in (spec.get("aliases") or [])]
+        units[str(canonical_key)] = {
+            "aliases": aliases,
+            "dimension": str(spec.get("dimension") or f"unit_{str(canonical_key).lower()}"),
+            "prefix_ok": bool(spec.get("prefix_ok", False)),
+        }
+    magnitudes = {
+        str(k).lower(): float(v)
+        for k, v in (data.get("magnitudes") or {}).items()
+    }
+    return {"units": units, "magnitudes": magnitudes}
+
+
 @dataclass
 class NumericQuantity:
     """Extracted numeric quantity normalized to canonical SI/clinical units."""
@@ -236,12 +259,18 @@ class NumericAuditResult:
     gold_fact_precision: float | None = None
     critical_numeric_error_rate: float | None = None
     gold_fact_unrelated_answer_numbers: int = 0
+    gold_fact_uncovered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def normalize_quantity(value: float, unit: str) -> tuple[float, str, str]:
+def normalize_quantity(
+    value: float,
+    unit: str,
+    *,
+    unit_lexicon: dict[str, Any] | None = None,
+) -> tuple[float, str, str]:
     """Normalize `(value, unit)` into `(canonical_value, canonical_unit, dimension)`."""
     key = re.sub(r"\s+", " ", unit.strip().lower())
     if key == "g":
@@ -256,10 +285,27 @@ def normalize_quantity(value: float, unit: str) -> tuple[float, str, str]:
         return (value * 1000.0, "mm", "length")
     if key == "k":
         return (value, "K", "temperature")
-    if key not in UNIT_CONVERSIONS:
-        return (value, unit.strip(), "unknown")
-    dimension, canonical_unit, factor = UNIT_CONVERSIONS[key]
-    return (value * factor, canonical_unit, dimension)
+    if key in UNIT_CONVERSIONS:
+        dimension, canonical_unit, factor = UNIT_CONVERSIONS[key]
+        return (value * factor, canonical_unit, dimension)
+    if unit_lexicon:
+        units_cfg = unit_lexicon.get("units") or {}
+        mag_cfg = {str(k).lower(): float(v) for k, v in (unit_lexicon.get("magnitudes") or {}).items()}
+        mult = 1.0
+        rem = key
+        parts = rem.split(" ", 1)
+        if len(parts) == 2 and parts[0] in mag_cfg:
+            mult = mag_cfg[parts[0]]
+            rem = parts[1].strip()
+        for canonical_unit, spec in units_cfg.items():
+            if not isinstance(spec, dict):
+                continue
+            aliases = {str(a).lower() for a in (spec.get("aliases") or [])}
+            aliases.add(str(canonical_unit).lower())
+            if rem in aliases:
+                dim = str(spec.get("dimension") or f"unit_{str(canonical_unit).lower()}")
+                return (value * mult, str(canonical_unit), dim)
+    return (value, unit.strip(), "unknown")
 
 
 _ANAPHORIC_OR_ATTRIBUTE_TOKENS: set[str] = {
@@ -467,10 +513,151 @@ def _comparators_compatible(ans_comp: str, gold_comp: str) -> bool:
     return a == g
 
 
+def _extract_custom_unit_quantities(
+    text: str,
+    unit_lexicon: dict[str, Any],
+    occupied_spans: list[tuple[int, int]],
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> list[NumericQuantity]:
+    """G2: Extract quantities matching an optional unit_lexicon (currency + magnitude words).
+
+    Does not claim spans already occupied by built-in patterns. Numbers followed by a magnitude
+    word but no unit alias stay unextracted.
+    """
+    units_cfg = unit_lexicon.get("units") or {}
+    if not units_cfg:
+        return []
+    mag_map = {str(k).lower(): float(v) for k, v in (unit_lexicon.get("magnitudes") or {}).items()}
+
+    all_aliases: dict[str, tuple[str, str]] = {}
+    prefix_aliases: dict[str, tuple[str, str]] = {}
+    for canonical_key, spec in units_cfg.items():
+        if not isinstance(spec, dict):
+            continue
+        dim = str(spec.get("dimension") or f"unit_{str(canonical_key).lower()}")
+        prefix_ok = bool(spec.get("prefix_ok", False))
+        alias_list = list(spec.get("aliases") or [])
+        if str(canonical_key).lower() not in {str(a).lower() for a in alias_list}:
+            alias_list.append(str(canonical_key))
+        for a in alias_list:
+            a_low = str(a).lower()
+            if not a_low:
+                continue
+            all_aliases[a_low] = (str(canonical_key), dim)
+            if prefix_ok:
+                prefix_aliases[a_low] = (str(canonical_key), dim)
+
+    if not all_aliases:
+        return []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe) for os_, oe in occupied_spans)
+
+    mag_alt = "|".join(re.escape(m) for m in sorted(mag_map, key=len, reverse=True))
+    mag_group = rf"(?:\s+(?P<mag>{mag_alt})(?![A-Za-z0-9_]))?" if mag_alt else ""
+
+    extracted: list[NumericQuantity] = []
+
+    # 1. Suffix form: <number> [<magnitude>] <alias>
+    suffix_alt = "|".join(re.escape(a) for a in sorted(all_aliases, key=len, reverse=True))
+    suffix_re = re.compile(
+        rf"(?<![A-Za-z0-9_])"
+        rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
+        rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
+        rf"{mag_group}"
+        rf"\s*(?P<alias>{suffix_alt})"
+        rf"(?![A-Za-z0-9_/])",
+        re.IGNORECASE,
+    )
+    for match in suffix_re.finditer(text):
+        if _overlaps(match.start(), match.end()):
+            continue
+        raw_val = match.group("value").replace(",", "")
+        try:
+            val = float(raw_val)
+        except ValueError:
+            continue
+        mag_tok = match.groupdict().get("mag")
+        mult = mag_map.get(mag_tok.lower(), 1.0) if mag_tok else 1.0
+        alias_key = match.group("alias").lower()
+        canonical_unit, dim = all_aliases[alias_key]
+        comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
+        ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+            text, match.start(), match.end(), entity_lexicon=entity_lexicon
+        )
+        occupied_spans.append((match.start(), match.end()))
+        extracted.append(
+            NumericQuantity(
+                value=val,
+                unit=f"{mag_tok} {match.group('alias')}" if mag_tok else match.group("alias"),
+                canonical_value=val * mult,
+                canonical_unit=canonical_unit,
+                dimension=dim,
+                entity_context=ctx,
+                raw_text=match.group(0).strip(),
+                comparator=comp,
+                ambiguous_entity=ambig,
+                anaphoric_unresolved=unres,
+                bound_entities=bound_ents,
+                attribute_tokens=attrs,
+            )
+        )
+
+    # 2. Prefix form (prefix_ok aliases only): <alias> <number> [<magnitude>] or <alias><number> [<magnitude>]
+    if prefix_aliases:
+        prefix_alt = "|".join(re.escape(a) for a in sorted(prefix_aliases, key=len, reverse=True))
+        prefix_re = re.compile(
+            rf"(?<![A-Za-z0-9_])"
+            rf"(?P<comp><=|>=|<|>|≤|≥)?\s*"
+            rf"(?P<alias>{prefix_alt})\s*"
+            rf"(?P<value>\d+(?:,\d{{3}})*(?:\.\d+)?)"
+            rf"{mag_group}"
+            rf"(?![A-Za-z0-9_/])",
+            re.IGNORECASE,
+        )
+        for match in prefix_re.finditer(text):
+            if _overlaps(match.start(), match.end()):
+                continue
+            raw_val = match.group("value").replace(",", "")
+            try:
+                val = float(raw_val)
+            except ValueError:
+                continue
+            mag_tok = match.groupdict().get("mag")
+            mult = mag_map.get(mag_tok.lower(), 1.0) if mag_tok else 1.0
+            alias_key = match.group("alias").lower()
+            canonical_unit, dim = prefix_aliases[alias_key]
+            comp = _detect_prose_comparator(text, match.start(), match.group("comp"))
+            ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
+                text, match.start(), match.end(), entity_lexicon=entity_lexicon
+            )
+            occupied_spans.append((match.start(), match.end()))
+            extracted.append(
+                NumericQuantity(
+                    value=val,
+                    unit=f"{mag_tok} {match.group('alias')}" if mag_tok else match.group("alias"),
+                    canonical_value=val * mult,
+                    canonical_unit=canonical_unit,
+                    dimension=dim,
+                    entity_context=ctx,
+                    raw_text=match.group(0).strip(),
+                    comparator=comp,
+                    ambiguous_entity=ambig,
+                    anaphoric_unresolved=unres,
+                    bound_entities=bound_ents,
+                    attribute_tokens=attrs,
+                )
+            )
+
+    return extracted
+
+
 def extract_quantities(
     text: str,
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
+    unit_lexicon: dict[str, Any] | None = None,
 ) -> list[NumericQuantity]:
     """Extract all `(value, unit, clause_context, comparator)` tuples, ranges, and clinical stats."""
     if not text:
@@ -578,6 +765,7 @@ def extract_quantities(
         ctx, ambig, unres, bound_ents, attrs = _extract_clause_context(
             text, match.start(), match.end(), entity_lexicon=entity_lexicon
         )
+        occupied_spans.append((match.start(), match.end()))
         found.append(
             NumericQuantity(
                 value=val,
@@ -591,6 +779,16 @@ def extract_quantities(
                 anaphoric_unresolved=unres,
                 bound_entities=bound_ents,
                 attribute_tokens=attrs,
+            )
+        )
+
+    if unit_lexicon:
+        found.extend(
+            _extract_custom_unit_quantities(
+                text,
+                unit_lexicon,
+                occupied_spans,
+                entity_lexicon=entity_lexicon,
             )
         )
 
@@ -657,18 +855,33 @@ def _exact_dose_value_match(
     return _values_match(a, b, rel_tol=rel_tol)
 
 
+def gold_fact_coverage(
+    gold_facts: list[GoldFact],
+    *,
+    entity_lexicon: dict[str, set[str]] | None = None,
+) -> list[str]:
+    """G1: Return sorted, de-duplicated `fact.entity` values that map to no lexicon group."""
+    uncovered: set[str] = set()
+    for fact in gold_facts:
+        fact_ctx = f"{fact.entity} {fact.attribute}".lower()
+        if not _canonical_entities(fact_ctx, entity_lexicon):
+            uncovered.add(fact.entity)
+    return sorted(uncovered)
+
+
 def evaluate_gold_facts(
     answer: str,
     gold_facts: list[GoldFact],
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
+    unit_lexicon: dict[str, Any] | None = None,
 ) -> tuple[float | None, float | None, float | None]:
-    """Score answer-level quantitative accuracy against structured `GoldFact`s (B2.4 & B3).
+    """Score answer-level quantitative accuracy against structured `GoldFact`s (B2.4, B3, G1, G2).
 
     Returns `(gold_fact_recall, gold_fact_precision, critical_numeric_error_rate)`.
     """
-    recall, precision, crit_rate, _ = _evaluate_gold_facts_detailed(
-        answer, gold_facts, entity_lexicon=entity_lexicon
+    recall, precision, crit_rate, _, _ = _evaluate_gold_facts_detailed(
+        answer, gold_facts, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon
     )
     return (recall, precision, crit_rate)
 
@@ -678,34 +891,50 @@ def _evaluate_gold_facts_detailed(
     gold_facts: list[GoldFact],
     *,
     entity_lexicon: dict[str, set[str]] | None = None,
-) -> tuple[float | None, float | None, float | None, int]:
+    unit_lexicon: dict[str, Any] | None = None,
+) -> tuple[float | None, float | None, float | None, int, int]:
     if not gold_facts:
-        return (None, None, None, 0)
+        return (None, None, None, 0, 0)
 
-    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon)
+    covered_facts: list[tuple[GoldFact, NumericQuantity]] = []
+    uncovered_count = 0
+    for fact in gold_facts:
+        fact_ctx = f"{fact.entity} {fact.attribute}".lower()
+        fact_entities = frozenset(_canonical_entities(fact_ctx, entity_lexicon))
+        if not fact_entities:
+            uncovered_count += 1
+            continue
+        f_val, f_unit, f_dim = normalize_quantity(fact.value, fact.unit, unit_lexicon=unit_lexicon)
+        covered_facts.append(
+            (
+                fact,
+                NumericQuantity(
+                    value=fact.value,
+                    unit=fact.unit,
+                    canonical_value=f_val,
+                    canonical_unit=f_unit,
+                    dimension=f_dim,
+                    entity_context=fact_ctx,
+                    raw_text=f"{fact.value} {fact.unit}",
+                    comparator=fact.comparator,
+                    bound_entities=fact_entities,
+                    attribute_tokens=frozenset(_attribute_tokens(fact_ctx)),
+                ),
+            )
+        )
+
+    if not covered_facts:
+        return (None, None, None, 0, uncovered_count)
+
+    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
     if not ans_quantities:
-        return (0.0, None, 0.0, 0)
+        return (0.0, None, 0.0, 0, uncovered_count)
 
     matched_facts = 0
     wrong_facts = 0
     used_ans_indices: set[int] = set()
 
-    for fact in gold_facts:
-        f_val, f_unit, f_dim = normalize_quantity(fact.value, fact.unit)
-        fact_ctx = f"{fact.entity} {fact.attribute}".lower()
-        fact_q = NumericQuantity(
-            value=fact.value,
-            unit=fact.unit,
-            canonical_value=f_val,
-            canonical_unit=f_unit,
-            dimension=f_dim,
-            entity_context=fact_ctx,
-            raw_text=f"{fact.value} {fact.unit}",
-            comparator=fact.comparator,
-            bound_entities=frozenset(_canonical_entities(fact_ctx, entity_lexicon)),
-            attribute_tokens=frozenset(_attribute_tokens(fact_ctx)),
-        )
-
+    for fact, fact_q in covered_facts:
         hit = False
         entity_dim_matched_indices: list[int] = []
         for idx, aq in enumerate(ans_quantities):
@@ -731,14 +960,14 @@ def _evaluate_gold_facts_detailed(
             used_ans_indices.update(entity_dim_matched_indices)
 
     unrelated_count = len(ans_quantities) - len(used_ans_indices)
-    recall = round(matched_facts / len(gold_facts), 4)
+    recall = round(matched_facts / len(covered_facts), 4)
     precision = (
         round(matched_facts / (matched_facts + wrong_facts), 4)
         if (matched_facts + wrong_facts) > 0
         else None
     )
-    crit_rate = round(wrong_facts / len(gold_facts), 4)
-    return (recall, precision, crit_rate, unrelated_count)
+    crit_rate = round(wrong_facts / len(covered_facts), 4)
+    return (recall, precision, crit_rate, unrelated_count, uncovered_count)
 
 
 def audit_numeric_fidelity(
@@ -750,18 +979,25 @@ def audit_numeric_fidelity(
     refuted_traps: list[str] | None = None,
     gold_facts: list[GoldFact] | None = None,
     entity_lexicon: dict[str, set[str]] | None = None,
+    unit_lexicon: dict[str, Any] | None = None,
     rel_tol: float = 0.01,
 ) -> NumericAuditResult:
     """Verify answer quantities with positive entity-binding (B2): supported, contradicted, or unverified."""
-    gf_recall, gf_precision, gf_crit, gf_unrelated = _evaluate_gold_facts_detailed(
-        answer, gold_facts or [], entity_lexicon=entity_lexicon
+    gf_recall, gf_precision, gf_crit, gf_unrelated, gf_uncovered = _evaluate_gold_facts_detailed(
+        answer, gold_facts or [], entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon
     )
 
-    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon)
-    ref_quantities = extract_quantities(reference_answer, entity_lexicon=entity_lexicon) if reference_answer else []
+    ans_quantities = extract_quantities(answer, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
+    ref_quantities = (
+        extract_quantities(reference_answer, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
+        if reference_answer
+        else []
+    )
 
     if not ans_quantities:
-        empty_answer_with_expected = (not (answer or "").strip()) and bool(gold_facts or ref_quantities)
+        empty_answer_with_expected = (not (answer or "").strip()) and bool(
+            (gold_facts and gf_uncovered < len(gold_facts)) or ref_quantities
+        )
         return NumericAuditResult(
             numeric_fidelity_rate=0.0 if empty_answer_with_expected else None,
             hard_numeric_contradiction_count=0,
@@ -772,6 +1008,7 @@ def audit_numeric_fidelity(
             gold_fact_precision=gf_precision,
             critical_numeric_error_rate=gf_crit,
             gold_fact_unrelated_answer_numbers=gf_unrelated,
+            gold_fact_uncovered_count=gf_uncovered,
         )
 
     cited_pool: list[RetrievedChunk] = []
@@ -784,16 +1021,22 @@ def audit_numeric_fidelity(
 
     evidence_quantities: list[NumericQuantity] = []
     for chunk in evidence_chunks:
-        evidence_quantities.extend(extract_quantities(chunk.text, entity_lexicon=entity_lexicon))
+        evidence_quantities.extend(
+            extract_quantities(chunk.text, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
+        )
     all_retrieved_quantities: list[NumericQuantity] = []
     for chunk in retrieved_chunks:
-        all_retrieved_quantities.extend(extract_quantities(chunk.text, entity_lexicon=entity_lexicon))
+        all_retrieved_quantities.extend(
+            extract_quantities(chunk.text, entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
+        )
     verification_pool = evidence_quantities + ref_quantities
     broad_pool = verification_pool + all_retrieved_quantities
 
     trap_quantities: list[NumericQuantity] = []
     for trap in refuted_traps or []:
-        trap_quantities.extend(extract_quantities(str(trap), entity_lexicon=entity_lexicon))
+        trap_quantities.extend(
+            extract_quantities(str(trap), entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon)
+        )
 
     supported_dims: set[str] = set()
     for q in ans_quantities:
@@ -900,4 +1143,5 @@ def audit_numeric_fidelity(
         gold_fact_precision=gf_precision,
         critical_numeric_error_rate=gf_crit,
         gold_fact_unrelated_answer_numbers=gf_unrelated,
+        gold_fact_uncovered_count=gf_uncovered,
     )
