@@ -173,7 +173,10 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 
 - Returning `"retrieved_chunks": []` is treated as a valid zero-hit retrieval (`status="ok"`).
 - Omitting the chunk field entirely raises `AdapterContractError` (`status="error"`); pass `require_chunks=False` only if you intentionally want answer-only evaluation with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
-- Pass `pipeline_version="..."` on `GenericCallableAdapter` and `OpenAICompatRAGAdapter` whenever the underlying pipeline changes: changes in code that a callable only calls, or in the remote service behind an HTTP endpoint, cannot be detected automatically if declarations stay identical.
+- Pass `pipeline_version="..."` on `GenericCallableAdapter` and `OpenAICompatRAGAdapter` whenever the underlying pipeline changes:
+  - The callable fingerprint is a hash of the function's compiled code (including called names and nested functions) plus its raw source text when available, and is stable across processes.
+  - It still cannot see changes **inside** helpers the callable calls, or behind HTTP services — set `pipeline_version` for those.
+  - A run upgraded from an older fingerprint is marked `PROVENANCE UNVERIFIED` when its callable could not be confirmed unchanged.
 
 ---
 

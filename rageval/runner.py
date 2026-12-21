@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import inspect
 import itertools
 import json
 import platform
 import re
 import shutil
 import subprocess
+import textwrap
+import types
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -121,9 +125,43 @@ _LEGACY_ADAPTER_SPEC_FIELDS = (
     "callable_code_sha256",
 )
 
+_CALLABLE_FINGERPRINT_VERSION = 2
 
-def _callable_code_sha256(fn: Any) -> str | None:
-    """H6: Best-effort hash of a callable's bytecode + constants to detect edits to query_fn."""
+
+def _stable_const_bytes(val: Any) -> bytes:
+    """Serialize a constant deterministically without memory addresses."""
+    if isinstance(val, types.CodeType):
+        return b"CODE:" + _hash_code_object(val)
+    if val is None or isinstance(val, (bool, int, float, complex, str, bytes)):
+        return f"{type(val).__name__}:{val!r}".encode()
+    if isinstance(val, tuple):
+        return b"TUPLE:(" + b",".join(_stable_const_bytes(x) for x in val) + b")"
+    if isinstance(val, list):
+        return b"LIST:[" + b",".join(_stable_const_bytes(x) for x in val) + b"]"
+    if isinstance(val, frozenset):
+        items = sorted(val, key=repr)
+        return b"FROZENSET:{" + b",".join(_stable_const_bytes(x) for x in items) + b"}"
+    return f"OTHER:{type(val).__module__}.{type(val).__qualname__}".encode()
+
+
+def _hash_code_object(code: types.CodeType) -> bytes:
+    """I1: Recursive stable hash of a Python code object (excludes filename, lineno, addresses)."""
+    h = hashlib.sha256()
+    h.update(b"CO_CODE:")
+    h.update(code.co_code)
+    h.update(b"\0CO_NAMES:")
+    h.update(repr(code.co_names).encode("utf-8"))
+    h.update(b"\0CO_VARNAMES:")
+    h.update(repr(code.co_varnames).encode("utf-8"))
+    h.update(b"\0CO_CONSTS:")
+    for c in code.co_consts:
+        h.update(_stable_const_bytes(c))
+        h.update(b"\x1f")
+    return h.digest()
+
+
+def _callable_code_sha256_v1(fn: Any) -> str | None:
+    """Exact 43bdd92 (v1) callable hash for verified legacy manifest upgrades."""
     code = getattr(fn, "__code__", None)
     if code is None:
         return None
@@ -133,17 +171,70 @@ def _callable_code_sha256(fn: Any) -> str | None:
     return h.hexdigest()
 
 
-def _compare_manifest_key(key: str, prev_val: Any, curr_val: Any) -> tuple[bool, list[str]]:
-    """H6/H7: Compare a manifest key with legacy-manifest compatibility.
+def _callable_code_sha256(fn: Any) -> str | None:
+    """I1: Stable cross-process callable fingerprint (recursive code walk + raw source + partial args)."""
+    if fn is None:
+        return None
 
-    Returns `(is_match, upgraded_field_names)`.
+    target: Any = fn
+    partial_parts: list[bytes] = []
+    while isinstance(target, functools.partial):
+        args_bytes = b",".join(_stable_const_bytes(a) for a in target.args)
+        kw_bytes = b",".join(
+            f"{k}=".encode() + _stable_const_bytes(v)
+            for k, v in sorted(target.keywords.items())
+        )
+        partial_parts.append(b"PARTIAL(" + args_bytes + b";" + kw_bytes + b")")
+        target = target.func
+
+    if inspect.ismethod(target) or hasattr(target, "__func__"):
+        target = target.__func__
+    elif (
+        callable(target)
+        and not inspect.isfunction(target)
+        and not inspect.isbuiltin(target)
+        and not hasattr(target, "__code__")
+    ):
+        target = type(target).__call__
+
+    code = getattr(target, "__code__", None)
+    code_walk_hash = _hash_code_object(code) if isinstance(code, types.CodeType) else b""
+
+    try:
+        source_bytes = textwrap.dedent(inspect.getsource(target)).encode("utf-8")
+    except (OSError, TypeError):
+        source_bytes = b""
+
+    if not code_walk_hash and not source_bytes and not partial_parts:
+        return None
+
+    h = hashlib.sha256()
+    h.update(code_walk_hash)
+    h.update(b"\0")
+    h.update(source_bytes)
+    if partial_parts:
+        h.update(b"\0")
+        h.update(b"|".join(partial_parts))
+    return h.hexdigest()
+
+
+def _compare_manifest_key(
+    key: str,
+    prev_val: Any,
+    curr_val: Any,
+    *,
+    adapter_v1_hashes: dict[str, str | None] | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """H6/H7/I1: Compare a manifest key with legacy-manifest compatibility.
+
+    Returns `(is_match, upgraded_field_names, unverified_keys)`.
     """
     if key == "entailment_backend":
         if isinstance(prev_val, str) and isinstance(curr_val, dict):
             if prev_val == curr_val.get("name"):
-                return True, ["entailment_backend"]
-            return False, []
-        return prev_val == curr_val, []
+                return True, ["entailment_backend"], []
+            return False, [], []
+        return prev_val == curr_val, [], []
 
     if key == "adapter_specs":
         if (
@@ -156,23 +247,44 @@ def _compare_manifest_key(key: str, prev_val: Any, curr_val: Any) -> tuple[bool,
             )
         ):
             upgraded: set[str] = set()
+            unverified: set[str] = set()
+            v1_map = adapter_v1_hashes or {}
             for ps, cs in zip(prev_val, curr_val, strict=True):
                 ps_cmp = dict(ps)
                 cs_cmp = dict(cs)
-                for lf in _LEGACY_ADAPTER_SPEC_FIELDS:
+                for lf in ("model_info_sha256", "pipeline_version"):
                     if lf not in ps_cmp and lf in cs_cmp:
                         cs_cmp.pop(lf)
                         upgraded.add(f"adapter_specs.{lf}")
+                if "callable_code_sha256" not in ps_cmp and "callable_code_sha256" in cs_cmp:
+                    ps_cmp.pop("callable_fingerprint_version", None)
+                    cs_cmp.pop("callable_code_sha256", None)
+                    cs_cmp.pop("callable_fingerprint_version", None)
+                    upgraded.add("adapter_specs.callable_code_sha256")
+                elif (
+                    "callable_code_sha256" in ps_cmp
+                    and "callable_code_sha256" in cs_cmp
+                    and ps_cmp.get("callable_fingerprint_version") != _CALLABLE_FINGERPRINT_VERSION
+                ):
+                    stored_old = ps_cmp.pop("callable_code_sha256", None)
+                    ps_cmp.pop("callable_fingerprint_version", None)
+                    cs_cmp.pop("callable_code_sha256", None)
+                    cs_cmp.pop("callable_fingerprint_version", None)
+                    upgraded.add("callable_code_sha256")
+                    adapter_name = str(cs.get("name", ""))
+                    v1_curr = v1_map.get(adapter_name)
+                    if not (v1_curr is not None and v1_curr == stored_old):
+                        unverified.add("callable_code_sha256")
                 if ps_cmp != cs_cmp:
-                    return False, []
-            return True, sorted(upgraded)
-        return prev_val == curr_val, []
+                    return False, [], []
+            return True, sorted(upgraded), sorted(unverified)
+        return prev_val == curr_val, [], []
 
-    return prev_val == curr_val, []
+    return prev_val == curr_val, [], []
 
 
 def _sanitize_adapter_spec(adapter: RAGPipelineAdapter) -> dict[str, Any]:
-    """Capture adapter type, declared model_info hash, pipeline_version, callable hash, and non-secret settings (B6, H6)."""
+    """Capture adapter type, declared model_info hash, pipeline_version, callable hash, and non-secret settings (B6, H6, I1)."""
     declared_model_info = getattr(adapter, "_model_info", None)
     if declared_model_info is None:
         mi = getattr(adapter, "model_info", None)
@@ -188,6 +300,7 @@ def _sanitize_adapter_spec(adapter: RAGPipelineAdapter) -> dict[str, Any]:
     query_fn = getattr(adapter, "_query_fn", None)
     if callable(query_fn):
         spec["callable_code_sha256"] = _callable_code_sha256(query_fn)
+        spec["callable_fingerprint_version"] = _CALLABLE_FINGERPRINT_VERSION
     settings: dict[str, Any] = {}
     for k, v in vars(adapter).items():
         if k.startswith("_") or k in {"name", "protocol_version", "pipeline_version"}:
@@ -677,21 +790,38 @@ class BenchmarkRunner:
         mixed_provenance = False
         mixed_keys: list[str] = []
         legacy_fields_upgraded: list[str] = []
+        provenance_unverified_keys: list[str] = []
+        adapter_v1_hashes = {
+            a.name: _callable_code_sha256_v1(getattr(a, "_query_fn", None))
+            for a in adapters
+            if callable(getattr(a, "_query_fn", None))
+        }
         if resume and manifest_path.exists():
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
             prev_contains_mock = bool(prev.get("contains_mock", False))
-            # H5: carry mixed_provenance, mixed_keys, and manifest_history across EVERY resume
+            # H5 + I1: carry mixed_provenance, mixed_keys, provenance_unverified_keys, and manifest_history across EVERY resume
             prior_manifest_history = list(prev.get("manifest_history") or [])
             mixed_provenance = bool(prev.get("mixed_provenance", False))
             mixed_keys = list(prev.get("mixed_keys") or [])
+            provenance_unverified_keys = list(prev.get("provenance_unverified_keys") or [])
 
             changed_keys: list[str] = []
             upgraded_acc: set[str] = set()
+            unverified_acc: set[str] = set()
             for key in compared_keys:
-                matched, upgraded = _compare_manifest_key(key, prev.get(key), manifest.get(key))
+                matched, upgraded, unverified = _compare_manifest_key(
+                    key,
+                    prev.get(key),
+                    manifest.get(key),
+                    adapter_v1_hashes=adapter_v1_hashes,
+                )
                 if not matched:
                     changed_keys.append(key)
                 upgraded_acc.update(upgraded)
+                unverified_acc.update(unverified)
+
+            if unverified_acc:
+                provenance_unverified_keys = sorted(set(provenance_unverified_keys) | unverified_acc)
 
             if not force_resume:
                 if changed_keys:
@@ -823,6 +953,11 @@ class BenchmarkRunner:
         manifest["provenance_unknown_records"] = provenance_unknown_total
         manifest["mixed_provenance"] = mixed_provenance
         manifest["mixed_keys"] = mixed_keys
+        if provenance_unverified_keys:
+            manifest["provenance_unverified_keys"] = provenance_unverified_keys
+            unverified_warning = f"PROVENANCE UNVERIFIED: {', '.join(provenance_unverified_keys)}"
+            if unverified_warning not in manifest["warnings"]:
+                manifest["warnings"].append(unverified_warning)
         if legacy_fields_upgraded:
             manifest["legacy_fields_upgraded"] = legacy_fields_upgraded
         if prior_manifest_history:
