@@ -61,10 +61,21 @@ _RESPONSE_PROVENANCE_KEYS = (
     "dataset_sha256",
     "cases_fingerprint",
     "adapter_specs",
-    "git_sha",
-    "package_version",
     "prompt_template_hashes",
 )
+
+
+def _evaluator_source_sha256() -> str:
+    """J1: SHA-256 over sorted relative paths and bytes of every *.py file under installed rageval/."""
+    pkg_root = Path(rageval.__file__).resolve().parent
+    h = hashlib.sha256()
+    py_files = sorted(pkg_root.rglob("*.py"), key=lambda p: p.relative_to(pkg_root).as_posix())
+    for p in py_files:
+        h.update(p.relative_to(pkg_root).as_posix().encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def _canonical_json_sha256(obj: Any) -> str | None:
@@ -125,7 +136,7 @@ _LEGACY_ADAPTER_SPEC_FIELDS = (
     "callable_code_sha256",
 )
 
-_CALLABLE_FINGERPRINT_VERSION = 2
+_CALLABLE_FINGERPRINT_VERSION = 3
 
 
 def _stable_const_bytes(val: Any) -> bytes:
@@ -160,22 +171,8 @@ def _hash_code_object(code: types.CodeType) -> bytes:
     return h.digest()
 
 
-def _callable_code_sha256_v1(fn: Any) -> str | None:
-    """Exact 43bdd92 (v1) callable hash for verified legacy manifest upgrades."""
-    code = getattr(fn, "__code__", None)
-    if code is None:
-        return None
-    h = hashlib.sha256()
-    h.update(code.co_code)
-    h.update(repr(code.co_consts).encode("utf-8"))
-    return h.hexdigest()
-
-
-def _callable_code_sha256(fn: Any) -> str | None:
-    """I1: Stable cross-process callable fingerprint (recursive code walk + raw source + partial args)."""
-    if fn is None:
-        return None
-
+def _unwrap_callable(fn: Any) -> tuple[Any, list[bytes]]:
+    """Unwrap functools.partial, bound methods, and callable objects."""
     target: Any = fn
     partial_parts: list[bytes] = []
     while isinstance(target, functools.partial):
@@ -196,7 +193,32 @@ def _callable_code_sha256(fn: Any) -> str | None:
         and not hasattr(target, "__code__")
     ):
         target = type(target).__call__
+    return target, partial_parts
 
+
+def _callable_has_closure(fn: Any) -> bool:
+    if fn is None:
+        return False
+    target, _ = _unwrap_callable(fn)
+    return bool(getattr(target, "__closure__", None))
+
+
+def _callable_code_sha256_v1(fn: Any) -> str | None:
+    """Exact 43bdd92 (v1) callable hash for verified/weak legacy manifest upgrades."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return None
+    h = hashlib.sha256()
+    h.update(code.co_code)
+    h.update(repr(code.co_consts).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _callable_code_sha256_v2(fn: Any) -> str | None:
+    """Exact 303e62f (v2) callable hash (recursive code walk + raw source + partial args, no closures)."""
+    if fn is None:
+        return None
+    target, partial_parts = _unwrap_callable(fn)
     code = getattr(target, "__code__", None)
     code_walk_hash = _hash_code_object(code) if isinstance(code, types.CodeType) else b""
 
@@ -218,23 +240,94 @@ def _callable_code_sha256(fn: Any) -> str | None:
     return h.hexdigest()
 
 
+def _closure_cell_bytes(val: Any, *, visited: set[int], depth: int) -> bytes:
+    """J3: Deterministically hash a closure cell value (literals, recursive functions, or type name)."""
+    if isinstance(val, (types.FunctionType, types.MethodType, functools.partial)):
+        if depth >= 5 or id(val) in visited:
+            return b"FN_LIMIT"
+        sub = _callable_code_sha256(val, _visited=visited | {id(val)}, _depth=depth + 1)
+        return b"FN:" + (sub.encode("ascii") if sub else b"NONE")
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return f"{type(val).__name__}:{val!r}".encode()
+    if isinstance(val, tuple):
+        return b"TUPLE:(" + b",".join(_closure_cell_bytes(x, visited=visited, depth=depth) for x in val) + b")"
+    if isinstance(val, list):
+        return b"LIST:[" + b",".join(_closure_cell_bytes(x, visited=visited, depth=depth) for x in val) + b"]"
+    return f"OTHER:{type(val).__module__}.{type(val).__qualname__}".encode()
+
+
+def _callable_code_sha256(
+    fn: Any,
+    *,
+    _visited: set[int] | None = None,
+    _depth: int = 0,
+) -> str | None:
+    """I1 + J3 (v3): Stable cross-process callable fingerprint (code walk + raw source + partial args + closures)."""
+    if fn is None:
+        return None
+
+    visited = set(_visited or set())
+    visited.add(id(fn))
+
+    target, partial_parts = _unwrap_callable(fn)
+    visited.add(id(target))
+
+    code = getattr(target, "__code__", None)
+    code_walk_hash = _hash_code_object(code) if isinstance(code, types.CodeType) else b""
+
+    try:
+        source_bytes = textwrap.dedent(inspect.getsource(target)).encode("utf-8")
+    except (OSError, TypeError):
+        source_bytes = b""
+
+    closure_parts: list[bytes] = []
+    closure = getattr(target, "__closure__", None)
+    if closure and isinstance(code, types.CodeType):
+        for var_name, cell in zip(code.co_freevars, closure, strict=False):
+            try:
+                cell_val = cell.cell_contents
+            except ValueError:
+                closure_parts.append(f"{var_name}=<empty>".encode())
+            else:
+                closure_parts.append(
+                    f"{var_name}=".encode() + _closure_cell_bytes(cell_val, visited=visited, depth=_depth)
+                )
+
+    if not code_walk_hash and not source_bytes and not partial_parts and not closure_parts:
+        return None
+
+    h = hashlib.sha256()
+    h.update(code_walk_hash)
+    h.update(b"\0")
+    h.update(source_bytes)
+    if partial_parts:
+        h.update(b"\0")
+        h.update(b"|".join(partial_parts))
+    if closure_parts:
+        h.update(b"\0CLOSURE:")
+        h.update(b"|".join(closure_parts))
+    return h.hexdigest()
+
+
 def _compare_manifest_key(
     key: str,
     prev_val: Any,
     curr_val: Any,
     *,
     adapter_v1_hashes: dict[str, str | None] | None = None,
-) -> tuple[bool, list[str], list[str]]:
-    """H6/H7/I1: Compare a manifest key with legacy-manifest compatibility.
+    adapter_v2_hashes: dict[str, str | None] | None = None,
+    adapter_has_closure: dict[str, bool] | None = None,
+) -> tuple[bool, list[str], list[str], dict[str, str]]:
+    """H6/H7/I1/J2/J3: Compare a manifest key with legacy-manifest compatibility.
 
-    Returns `(is_match, upgraded_field_names, unverified_keys)`.
+    Returns `(is_match, upgraded_field_names, unverified_keys, weak_reasons_map)`.
     """
     if key == "entailment_backend":
         if isinstance(prev_val, str) and isinstance(curr_val, dict):
             if prev_val == curr_val.get("name"):
-                return True, ["entailment_backend"], []
-            return False, [], []
-        return prev_val == curr_val, [], []
+                return True, ["entailment_backend"], [], {}
+            return False, [], [], {}
+        return prev_val == curr_val, [], [], {}
 
     if key == "adapter_specs":
         if (
@@ -248,7 +341,10 @@ def _compare_manifest_key(
         ):
             upgraded: set[str] = set()
             unverified: set[str] = set()
+            weak_reasons: dict[str, str] = {}
             v1_map = adapter_v1_hashes or {}
+            v2_map = adapter_v2_hashes or {}
+            closure_map = adapter_has_closure or {}
             for ps, cs in zip(prev_val, curr_val, strict=True):
                 ps_cmp = dict(ps)
                 cs_cmp = dict(cs)
@@ -267,20 +363,34 @@ def _compare_manifest_key(
                     and ps_cmp.get("callable_fingerprint_version") != _CALLABLE_FINGERPRINT_VERSION
                 ):
                     stored_old = ps_cmp.pop("callable_code_sha256", None)
-                    ps_cmp.pop("callable_fingerprint_version", None)
+                    old_ver = ps_cmp.pop("callable_fingerprint_version", None)
                     cs_cmp.pop("callable_code_sha256", None)
                     cs_cmp.pop("callable_fingerprint_version", None)
                     upgraded.add("callable_code_sha256")
                     adapter_name = str(cs.get("name", ""))
-                    v1_curr = v1_map.get(adapter_name)
-                    if not (v1_curr is not None and v1_curr == stored_old):
-                        unverified.add("callable_code_sha256")
+                    if old_ver == 2:
+                        v2_curr = v2_map.get(adapter_name)
+                        if v2_curr is not None and v2_curr == stored_old:
+                            if closure_map.get(adapter_name, False):
+                                weak_reasons["callable_code_sha256"] = (
+                                    "v2 match; closure values not covered by the v2 fingerprint"
+                                )
+                        else:
+                            unverified.add("callable_code_sha256")
+                    else:
+                        v1_curr = v1_map.get(adapter_name)
+                        if v1_curr is not None and v1_curr == stored_old:
+                            weak_reasons["callable_code_sha256"] = (
+                                "v1 match; called names were not covered by the v1 fingerprint"
+                            )
+                        else:
+                            unverified.add("callable_code_sha256")
                 if ps_cmp != cs_cmp:
-                    return False, [], []
-            return True, sorted(upgraded), sorted(unverified)
-        return prev_val == curr_val, [], []
+                    return False, [], [], {}
+            return True, sorted(upgraded), sorted(unverified), weak_reasons
+        return prev_val == curr_val, [], [], {}
 
-    return prev_val == curr_val, [], []
+    return prev_val == curr_val, [], [], {}
 
 
 def _sanitize_adapter_spec(adapter: RAGPipelineAdapter) -> dict[str, Any]:
@@ -748,6 +858,7 @@ class BenchmarkRunner:
         }
 
         cases_fp = _cases_fingerprint(cases)
+        curr_eval_src = _evaluator_source_sha256()
         manifest: dict[str, Any] = {
             "run_id": rid,
             "dataset_sha256": dataset_sha256,
@@ -759,6 +870,7 @@ class BenchmarkRunner:
             "unit_lexicon_sha256": _canonical_json_sha256(self.unit_lexicon),
             "package_version": rageval.__version__,
             "git_sha": _detect_git_sha(),
+            "evaluator_source_sha256": curr_eval_src,
             "adapter_specs": [_sanitize_adapter_spec(a) for a in adapters],
             "prompt_template_hashes": _prompt_template_hashes(),
             "pipelines": [a.name for a in adapters],
@@ -778,8 +890,6 @@ class BenchmarkRunner:
             "entailment_backend",
             "entity_lexicon_sha256",
             "unit_lexicon_sha256",
-            "package_version",
-            "git_sha",
             "adapter_specs",
             "prompt_template_hashes",
             "contains_mock",
@@ -791,37 +901,80 @@ class BenchmarkRunner:
         mixed_keys: list[str] = []
         legacy_fields_upgraded: list[str] = []
         provenance_unverified_keys: list[str] = []
+        provenance_weak_keys: list[str] = []
+        provenance_weak_reasons: dict[str, str] = {}
+        evaluator_upgraded_from: dict[str, Any] | None = None
         adapter_v1_hashes = {
             a.name: _callable_code_sha256_v1(getattr(a, "_query_fn", None))
+            for a in adapters
+            if callable(getattr(a, "_query_fn", None))
+        }
+        adapter_v2_hashes = {
+            a.name: _callable_code_sha256_v2(getattr(a, "_query_fn", None))
+            for a in adapters
+            if callable(getattr(a, "_query_fn", None))
+        }
+        adapter_has_closure = {
+            a.name: _callable_has_closure(getattr(a, "_query_fn", None))
             for a in adapters
             if callable(getattr(a, "_query_fn", None))
         }
         if resume and manifest_path.exists():
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
             prev_contains_mock = bool(prev.get("contains_mock", False))
-            # H5 + I1: carry mixed_provenance, mixed_keys, provenance_unverified_keys, and manifest_history across EVERY resume
+            # H5 + I1 + J2: carry sticky provenance fields and manifest_history across EVERY resume
             prior_manifest_history = list(prev.get("manifest_history") or [])
             mixed_provenance = bool(prev.get("mixed_provenance", False))
             mixed_keys = list(prev.get("mixed_keys") or [])
             provenance_unverified_keys = list(prev.get("provenance_unverified_keys") or [])
+            provenance_weak_keys = list(prev.get("provenance_weak_keys") or [])
+            provenance_weak_reasons = dict(prev.get("provenance_weak_reasons") or {})
 
             changed_keys: list[str] = []
             upgraded_acc: set[str] = set()
             unverified_acc: set[str] = set()
+            weak_reasons_acc: dict[str, str] = {}
             for key in compared_keys:
-                matched, upgraded, unverified = _compare_manifest_key(
+                matched, upgraded, unverified, weak_r = _compare_manifest_key(
                     key,
                     prev.get(key),
                     manifest.get(key),
                     adapter_v1_hashes=adapter_v1_hashes,
+                    adapter_v2_hashes=adapter_v2_hashes,
+                    adapter_has_closure=adapter_has_closure,
                 )
                 if not matched:
                     changed_keys.append(key)
                 upgraded_acc.update(upgraded)
                 unverified_acc.update(unverified)
+                weak_reasons_acc.update(weak_r)
+
+            # J1: Evaluate evaluator identity separately (never refuses normal resume, never sets mixed_provenance)
+            prev_pkg = prev.get("package_version")
+            prev_git = prev.get("git_sha")
+            prev_src = prev.get("evaluator_source_sha256")
+            if prev_src is None:
+                upgraded_acc.add("evaluator_source_sha256")
+            eval_changed = (
+                prev_pkg != manifest["package_version"]
+                or (prev_git is not None and prev_git != manifest["git_sha"])
+                or (prev_src is not None and prev_src != manifest["evaluator_source_sha256"])
+            )
+            eval_unknown = (not eval_changed) and (prev_src is None)
+            if eval_changed or eval_unknown:
+                evaluator_upgraded_from = {
+                    "package_version": prev_pkg,
+                    "git_sha": prev_git,
+                    "evaluator_source_sha256": prev_src,
+                    "reason": "evaluator changed" if eval_changed else "previous evaluator identity unknown",
+                }
+                scoring_changed = True
 
             if unverified_acc:
                 provenance_unverified_keys = sorted(set(provenance_unverified_keys) | unverified_acc)
+            if weak_reasons_acc:
+                provenance_weak_keys = sorted(set(provenance_weak_keys) | set(weak_reasons_acc.keys()))
+                provenance_weak_reasons.update(weak_reasons_acc)
 
             if not force_resume:
                 if changed_keys:
@@ -830,16 +983,18 @@ class BenchmarkRunner:
                         f"Resume provenance mismatch on '{key}': previous={prev.get(key)!r} "
                         f"vs current={manifest.get(key)!r}. Use a new --run-id or pass --force-resume."
                     )
-                if upgraded_acc:
+                if upgraded_acc or evaluator_upgraded_from is not None:
                     prev_snapshot = {k: v for k, v in prev.items() if k != "manifest_history"}
                     prior_manifest_history.append(prev_snapshot)
+                if upgraded_acc:
                     legacy_fields_upgraded = sorted(upgraded_acc)
             else:
                 prev_snapshot = {k: v for k, v in prev.items() if k != "manifest_history"}
                 prior_manifest_history.append(prev_snapshot)
                 if upgraded_acc:
                     legacy_fields_upgraded = sorted(upgraded_acc)
-                scoring_changed = any(k in _SCORING_PROVENANCE_KEYS for k in changed_keys)
+                if any(k in _SCORING_PROVENANCE_KEYS for k in changed_keys):
+                    scoring_changed = True
                 changed_response_keys = [k for k in changed_keys if k in _RESPONSE_PROVENANCE_KEYS]
                 if changed_response_keys:
                     mixed_provenance = True
@@ -854,6 +1009,8 @@ class BenchmarkRunner:
         cases_by_id = {c.case_id: c for c in cases}
         records_by_pipeline: dict[str, list[EvalRecord]] = {}
         pipeline_summaries: dict[str, PipelineSummary] = {}
+        total_rescored_ok = 0
+        total_not_rescored_error = 0
 
         for adapter in adapters:
             slug = _slugify(adapter.name)
@@ -867,7 +1024,7 @@ class BenchmarkRunner:
                     "without --force-resume (mock laundering guard)."
                 )
 
-            # G3: On forced resume with changed scoring settings, re-score reused records from stored responses
+            # G3 + J1: On scoring change or evaluator upgrade, re-score reused ok records from stored responses
             if scoring_changed and existing_records:
                 rescored_ts = datetime.now(timezone.utc).isoformat()
                 rescored_existing: list[EvalRecord] = []
@@ -887,7 +1044,10 @@ class BenchmarkRunner:
                                 rescored_at=rescored_ts,
                             )
                         )
+                        total_rescored_ok += 1
                     else:
+                        if case_obj is not None and old_rec.status == "error":
+                            total_not_rescored_error += 1
                         rescored_existing.append(old_rec)
                 existing_records = rescored_existing
                 _write_checkpoint_records(records_path, existing_records)
@@ -953,11 +1113,20 @@ class BenchmarkRunner:
         manifest["provenance_unknown_records"] = provenance_unknown_total
         manifest["mixed_provenance"] = mixed_provenance
         manifest["mixed_keys"] = mixed_keys
+        if evaluator_upgraded_from is not None:
+            manifest["evaluator_upgraded_from"] = evaluator_upgraded_from
+            manifest["evaluator_rescore_summary"] = {
+                "rescored_ok": total_rescored_ok,
+                "not_rescored_error": total_not_rescored_error,
+            }
         if provenance_unverified_keys:
             manifest["provenance_unverified_keys"] = provenance_unverified_keys
             unverified_warning = f"PROVENANCE UNVERIFIED: {', '.join(provenance_unverified_keys)}"
             if unverified_warning not in manifest["warnings"]:
                 manifest["warnings"].append(unverified_warning)
+        if provenance_weak_keys:
+            manifest["provenance_weak_keys"] = provenance_weak_keys
+            manifest["provenance_weak_reasons"] = provenance_weak_reasons
         if legacy_fields_upgraded:
             manifest["legacy_fields_upgraded"] = legacy_fields_upgraded
         if prior_manifest_history:

@@ -81,6 +81,30 @@ def render_markdown_report(result: BenchmarkResult) -> str:
             ]
         )
 
+    if result.manifest.get("evaluator_upgraded_from"):
+        rs = result.manifest.get("evaluator_rescore_summary") or {}
+        n_ok = int(rs.get("rescored_ok", 0))
+        n_err = int(rs.get("not_rescored_error", 0))
+        err_suffix = f"; {n_err} error records not re-scored" if n_err > 0 else ""
+        lines.extend(
+            [
+                f"> **EVALUATOR UPGRADED: re-scored {n_ok} records{err_suffix}**",
+                "",
+            ]
+        )
+
+    weak_keys = result.manifest.get("provenance_weak_keys") or []
+    weak_reasons = result.manifest.get("provenance_weak_reasons") or {}
+    for wk in weak_keys:
+        reason = str(weak_reasons.get(wk, ""))
+        if reason.startswith("v1 match"):
+            detail = "legacy v1 match; called names not verified"
+        elif reason:
+            detail = reason
+        else:
+            detail = "legacy match"
+        lines.extend([f"> **PROVENANCE WEAK: {wk} ({detail})**", ""])
+
     for rw in result.manifest.get("warnings") or []:
         lines.extend([f"> **WARNING:** `{rw}`", ""])
 
@@ -199,6 +223,24 @@ def render_html_report(result: BenchmarkResult) -> str:
         header_warning_banners += (
             f'<div class="mock-banner">MIXED PROVENANCE — Forced resume combined records across '
             f"changed response settings ({mk}).</div>"
+        )
+    if result.manifest.get("evaluator_upgraded_from"):
+        rs = result.manifest.get("evaluator_rescore_summary") or {}
+        n_ok = int(rs.get("rescored_ok", 0))
+        n_err = int(rs.get("not_rescored_error", 0))
+        err_suffix = f"; {n_err} error records not re-scored" if n_err > 0 else ""
+        header_warning_banners += (
+            f'<div class="mock-banner">EVALUATOR UPGRADED: re-scored {n_ok} records'
+            f"{html.escape(err_suffix)}</div>"
+        )
+    weak_keys_html = result.manifest.get("provenance_weak_keys") or []
+    weak_reasons_html = result.manifest.get("provenance_weak_reasons") or {}
+    for wk in weak_keys_html:
+        reason = str(weak_reasons_html.get(wk, ""))
+        detail = "legacy v1 match; called names not verified" if reason.startswith("v1 match") else (reason or "legacy match")
+        header_warning_banners += (
+            f'<div class="mock-banner">PROVENANCE WEAK: {html.escape(str(wk))} '
+            f"({html.escape(detail)})</div>"
         )
     for rw in result.manifest.get("warnings") or []:
         header_warning_banners += f'<div class="mock-banner">{html.escape(str(rw))}</div>'

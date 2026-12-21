@@ -174,9 +174,15 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 - Returning `"retrieved_chunks": []` is treated as a valid zero-hit retrieval (`status="ok"`).
 - Omitting the chunk field entirely raises `AdapterContractError` (`status="error"`); pass `require_chunks=False` only if you intentionally want answer-only evaluation with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
 - Pass `pipeline_version="..."` on `GenericCallableAdapter` and `OpenAICompatRAGAdapter` whenever the underlying pipeline changes:
-  - The callable fingerprint is a hash of the function's compiled code (including called names and nested functions) plus its raw source text when available, and is stable across processes.
-  - It still cannot see changes **inside** helpers the callable calls, or behind HTTP services — set `pipeline_version` for those.
-  - A run upgraded from an older fingerprint is marked `PROVENANCE UNVERIFIED` when its callable could not be confirmed unchanged.
+  - The callable fingerprint is a hash of the function's compiled code (including called names and nested functions), its raw source text when available, plus its closure values and captured functions, and is stable across processes.
+  - Changes inside helpers reached **only** through globals or behind HTTP services still need `pipeline_version`.
+  - A run upgraded from an older fingerprint is marked `PROVENANCE UNVERIFIED` when its callable could not be confirmed unchanged, or `PROVENANCE WEAK` when confirmed only by a legacy fingerprint that did not cover called names or closures.
+
+### Resuming Runs
+
+- **User scoring-setting changes** (entity/unit lexicons, entailment backend, judge, `reference_free`) require `--force-resume` and re-score reused records from their stored responses.
+- **Evaluator upgrades** (`package_version`, `git_sha`, or `evaluator_source_sha256` changed or previously unknown) resume normally without `--force-resume`, automatically re-score reused `ok` records under the current evaluator without setting `mixed_provenance`, and print `EVALUATOR UPGRADED: re-scored <n> records` in the report header.
+- Legacy fingerprint upgrades that match only a weaker historical fingerprint emit a sticky `PROVENANCE WEAK` header line (cleared only by `--overwrite`).
 
 ---
 
