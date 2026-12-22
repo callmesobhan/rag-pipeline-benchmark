@@ -249,11 +249,18 @@ class NumericQuantity:
     bound_entities: frozenset[str] = frozenset()
     attribute_tokens: frozenset[str] = frozenset()
     study_group: str | None = None  # K1: "intervention" / "control" when stated unambiguously
+    # L1: wording around the number, used only to decide support in `audit_numeric_fidelity`
+    statement_words: frozenset[str] = field(default=frozenset(), repr=False)
+    words_before: frozenset[str] = field(default=frozenset(), repr=False)
+    words_after: frozenset[str] = field(default=frozenset(), repr=False)
+    negated: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["bound_entities"] = sorted(self.bound_entities)
         d["attribute_tokens"] = sorted(self.attribute_tokens)
+        for key in ("statement_words", "words_before", "words_after", "negated"):
+            del d[key]
         return d
 
 
@@ -933,7 +940,101 @@ def _extract_quantities_with_spans(
         )
 
     _assign_study_groups(text, found, occupied_spans)
+    for q, (start, end) in zip(found, occupied_spans, strict=True):
+        _attach_wording(text, q, start, end)
     return found, occupied_spans
+
+
+_STATEMENT_CHARS = 250
+_NEAR_WORDS = 4
+_MIN_SHARED_WORDS = 3
+_WORD_RE = re.compile(r"[a-z][a-z0-9-]*")
+_STATEMENT_END_RE = re.compile(r"[.!?](?=\s|$)")
+_NEGATED_VALUE_RE = re.compile(r"\b(?:not|never)\s+(?:\w+\s+){0,4}$", re.IGNORECASE)
+
+
+def _content_words(text: str) -> list[str]:
+    return [
+        w.rstrip("s")
+        for w in _WORD_RE.findall(text.lower())
+        if w not in _STOPWORDS and w not in _FUNCTION_WORDS and (len(w) > 2 or _DOSE_VOL_ATTR_RE.match(w))
+    ]
+
+
+def _attach_wording(text: str, q: NumericQuantity, start: int, end: int) -> None:
+    """L1: Record the words of the statement around a number, at most 250 characters each way.
+
+    A line break does not end a statement, because text from PDFs breaks lines mid-sentence.
+    A statement without its own subject ("It was 4%") also takes the statement before it.
+    """
+    lo, hi = max(0, start - _STATEMENT_CHARS), min(len(text), end + _STATEMENT_CHARS)
+    previous = lo
+    for m in _STATEMENT_END_RE.finditer(text, lo, hi):
+        if _SENTENCE_ABBR_RE.search(text[max(0, m.start() - 10) : m.start()]):
+            continue
+        if m.end() <= start:
+            previous, lo = lo, m.end()
+        elif m.start() >= end:
+            hi = m.start()
+            break
+    q.negated = bool(_NEGATED_VALUE_RE.search(text[lo:start]))
+    if _subject_span_is_anaphoric(text[lo:start]):
+        lo = previous
+    before, after = _content_words(text[lo:start]), _content_words(text[end:hi])
+    q.statement_words = frozenset(before + after)
+    q.words_before = frozenset(before[-_NEAR_WORDS:])
+    q.words_after = frozenset(after[:_NEAR_WORDS])
+
+
+def _near_score(a: NumericQuantity, b: NumericQuantity) -> int:
+    """L1: Shared words next to both numbers. Words on the same side count twice."""
+    return (
+        len((a.words_before | a.words_after) & (b.words_before | b.words_after))
+        + len(a.words_before & b.words_before)
+        + len(a.words_after & b.words_after)
+    )
+
+
+def _same_kind(q: NumericQuantity, ev: NumericQuantity) -> bool:
+    return q.dimension == ev.dimension or {q.dimension, ev.dimension} <= _COMPATIBLE_DOSE_DIMS
+
+
+def _same_subject(q: NumericQuantity, ev: NumericQuantity) -> bool:
+    """L1: Same kind of number, no study-group conflict, and the same lexicon entity if the answer names one (B2.3)."""
+    return _same_kind(q, ev) and _groups_compatible(q, ev) and (not q.bound_entities or _entities_match(q, ev))
+
+
+def _wording_covers(q: NumericQuantity, ev: NumericQuantity) -> bool:
+    """L1: For a number without a lexicon entity, the evidence must repeat at least half of its statement's words."""
+    if q.negated != ev.negated:
+        return False
+    if q.bound_entities:
+        return True
+    if (
+        q.ambiguous_entity
+        or ev.ambiguous_entity
+        or ev.anaphoric_unresolved
+        or not _attributes_compatible(q.attribute_tokens, ev.attribute_tokens)
+        or not _comparators_compatible(q.comparator, ev.comparator)
+    ):
+        return False
+    shared = len(q.statement_words & ev.statement_words)
+    return shared >= _MIN_SHARED_WORDS and 2 * shared >= len(q.statement_words)
+
+
+def _is_supported(q: NumericQuantity, pool: list[NumericQuantity], rel_tol: float) -> bool:
+    """L1: The evidence gives this value for this subject, and no other value there fits the nearby words better."""
+    fits: list[int] = []
+    rivals: list[int] = []
+    for ev in pool:
+        if not _same_subject(q, ev):
+            continue
+        if not _values_match(q, ev, rel_tol=rel_tol):
+            if q.negated == ev.negated:
+                rivals.append(_near_score(q, ev))
+        elif _wording_covers(q, ev):
+            fits.append(_near_score(q, ev))
+    return bool(fits) and max(fits) >= max(rivals, default=0) and (bool(q.bound_entities) or max(fits) >= 2)
 
 
 def extract_quantities(
@@ -1259,11 +1360,7 @@ def audit_numeric_fidelity(
 
     supported_dims: set[str] = set()
     for q in ans_quantities:
-        if any(
-            _quantities_match(q, ev, rel_tol=rel_tol)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
-            for ev in broad_pool
-        ):
+        if _is_supported(q, verification_pool, rel_tol) or _is_supported(q, broad_pool, rel_tol):
             supported_dims.add(q.dimension)
 
     supported = 0
@@ -1272,15 +1369,7 @@ def audit_numeric_fidelity(
     unverified: list[dict[str, Any]] = []
 
     for q in ans_quantities:
-        if any(
-            _quantities_match(q, ev, rel_tol=rel_tol)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
-            for ev in verification_pool
-        ) or any(
-            _quantities_match(q, ev, rel_tol=rel_tol)
-            or _exact_dose_value_match(q, ev, rel_tol=rel_tol)
-            for ev in broad_pool
-        ):
+        if _is_supported(q, verification_pool, rel_tol) or _is_supported(q, broad_pool, rel_tol):
             supported += 1
             evaluated_count += 1
             continue
@@ -1318,6 +1407,22 @@ def audit_numeric_fidelity(
             )
             continue
 
+        # L2: the value is in the evidence, but the wording does not show that it is the same statement
+        if any(
+            _same_subject(q, ev) and _values_match(q, ev, rel_tol=rel_tol)
+            for ev in broad_pool
+        ):
+            unverified.append(
+                {
+                    "answer_raw": q.raw_text,
+                    "canonical": f"{q.canonical_value:g} {q.canonical_unit}",
+                    "dimension": q.dimension,
+                    "entity_context": q.entity_context,
+                    "reason": "value_found_context_differs",
+                }
+            )
+            continue
+
         # Contradiction ONLY when same dimension AND positive entity match in lexicon
         same_dim_pos = [
             ev
@@ -1346,6 +1451,9 @@ def audit_numeric_fidelity(
                     "canonical": f"{q.canonical_value:g} {q.canonical_unit}",
                     "dimension": q.dimension,
                     "entity_context": q.entity_context,
+                    "reason": "value_found_context_differs"
+                    if any(_same_kind(q, ev) and _values_match(q, ev, rel_tol=rel_tol) for ev in broad_pool)
+                    else "value_not_found",
                 }
             )
 
