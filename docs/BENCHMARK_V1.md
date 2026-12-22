@@ -39,6 +39,10 @@ Secondary scores: Recall@5, nDCG@5, and precision, recall and F1 of the cited pa
 
 `VALIDATION.md` compares the word-overlap check, a language-model support check and token F1 with labels made by people in RAGTruth, ExpertQA and QA-Eval. Thresholds come from separate development data. None of these checks enters the primary score. A check below the gate stays experimental.
 
+## Reference models
+
+Qwen3-8B and Mistral-7B are always included. Qwen3-32B, compressed to 4 bits, shows how a stronger model scores. It was added before any test answer existed and is optional, because it needs a GPU with more memory than an L4. Its difference from Qwen3-8B mixes model size and compression.
+
 ## Speed
 
 `SPEED.md` gives search time for 25%, 50% and 100% of the corpus, and answers per minute with 1, 4 and 16 parallel requests, with memory use. Speed never enters the score, and times from different hardware are not comparable.

@@ -537,11 +537,16 @@ def test_e4_only_the_reference_gpu_counts(monkeypatch):
         speed.reference_gpu()
 
 
-def test_f1_publication_check_allows_only_the_doi_after_the_tag(monkeypatch, tmp_path):
+def load_gate():
     path = Path(__file__).resolve().parents[1] / "tools" / "release_check.py"
     spec = importlib.util.spec_from_file_location("release_check", path)
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
+    return gate
+
+
+def test_f1_publication_check_allows_only_the_doi_after_the_tag(monkeypatch, tmp_path):
+    gate = load_gate()
     state = {"diff": "README.md\nCITATION.cff\n", "base": "tag", "record": "github.com/o/r/tree/v1.0.0"}
     replies = {"fetch": "", "rev-parse": "head", "rev-list": "tag"}
     monkeypatch.setattr(gate, "git", lambda *a: state["base"] if a[0] == "merge-base" else state["diff"] if a[0] == "diff" else replies[a[0]])
@@ -585,3 +590,15 @@ def test_d6_answers_to_unanswerable_questions_are_counted(built):
     assert board["suspect_unanswerable"] == 1 and "u1" not in str(board)
     assert (row["a"]["primary"], row["a"]["primary_without_suspects"]) == (0.5, 1.0)
     assert (row["b"]["primary"], row["b"]["primary_without_suspects"]) == (0.5, 0.0)
+
+
+def test_f2_optional_generator_is_required_once_started(monkeypatch, tmp_path):
+    gate = load_gate()
+    monkeypatch.setattr(gate, "BENCH", tmp_path)
+    assert gate.generators() == ("qwen3-8b", "mistral-7b")
+    (tmp_path / "results" / "bm25__qwen3-32b-awq").mkdir(parents=True)
+    assert gate.generators() == ("qwen3-8b", "mistral-7b", "qwen3-32b-awq")
+    monkeypatch.setattr(gate, "BENCH", tmp_path / "other")
+    (tmp_path / "other" / "speed").mkdir(parents=True)
+    (tmp_path / "other" / "speed" / "qwen3-32b-awq.json").write_text("{}", encoding="utf-8")
+    assert gate.generators()[-1] == "qwen3-32b-awq"

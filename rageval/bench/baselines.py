@@ -26,9 +26,11 @@ MODELS = {
     "rerank": ("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a"),
     "qwen3-8b": ("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218"),
     "mistral-7b": ("mistralai/Mistral-7B-Instruct-v0.3", "c170c708c41dac9275d15a8fff4eca08d52bab71"),
+    "qwen3-32b-awq": ("Qwen/Qwen3-32B-AWQ", "0499c3ac83fdef8810b907a23894ba91e95eddd8"),  # 4-bit
 }
 RETRIEVERS = ("closed_book", "bm25", "dense", "hybrid", "hybrid_rerank", "oracle")
 GENERATORS = ("qwen3-8b", "mistral-7b")
+OPTIONAL_GENERATORS = ("qwen3-32b-awq",)  # needs more than an L4; the release does not wait for it
 SCHEMA = {
     "type": "object",
     "properties": {

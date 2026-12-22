@@ -33,7 +33,7 @@ It combines:
 
 - [What it measures, how to submit, and its limits](docs/BENCHMARK_V1.md)
 - [Data card](docs/DATA_CARD_V1.md)
-- [Leaderboard with 13 reference systems](benchmark/v1/LEADERBOARD.md)
+- [Leaderboard with the reference systems](benchmark/v1/LEADERBOARD.md)
 - [Automatic checks compared with human labels](benchmark/v1/VALIDATION.md)
 - [Speed and memory](benchmark/v1/SPEED.md)
 

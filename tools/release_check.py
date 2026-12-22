@@ -23,10 +23,15 @@ from rageval.bench.__main__ import load_predictions  # noqa: E402
 from rageval.bench.score import leaderboard, render_leaderboard  # noqa: E402
 
 BENCH, DATA = ROOT / "benchmark/v1", ROOT / "benchmark/data"
-SYSTEMS = {"always_abstain", *(f"{r}__{g}" for r in baselines.RETRIEVERS for g in baselines.GENERATORS)}
 HIGH_ERROR_RATE = 0.05
 problems: list[str] = []
 notices: list[str] = []  # valid but surprising results: publish them with an explanation
+
+
+def generators() -> tuple[str, ...]:
+    """The required generators, and each optional one with test or speed files. Those must then be complete."""
+    started = {p.name.partition("__")[2] for p in (BENCH / "results").glob("*__*")} | {p.stem for p in (BENCH / "speed").glob("*.json")}
+    return baselines.GENERATORS + tuple(g for g in baselines.OPTIONAL_GENERATORS if g in started)
 
 
 def need(ok: object, message: str) -> None:
@@ -72,13 +77,15 @@ def data() -> None:
 def results() -> None:
     cases, corpus = build.load_frozen(DATA, BENCH, "test")
     systems = load_predictions(BENCH / "results")
-    need(set(systems) >= SYSTEMS, f"results: missing systems {sorted(SYSTEMS - set(systems))}")
+    expected = {"always_abstain", *(f"{r}__{g}" for r in baselines.RETRIEVERS for g in generators())}
+    need(set(systems) >= expected, f"results: missing systems {sorted(expected - set(systems))}")
+    notices.extend(f"This release has no results for the optional model {g}" for g in baselines.OPTIONAL_GENERATORS if g not in generators())
     for name, preds in systems.items():
         info = json.loads((BENCH / "results" / name / "system.json").read_text(encoding="utf-8"))
         errors = sum(p.error is not None for p in preds)
         if errors > HIGH_ERROR_RATE * len(cases):
             notices.append(f"{name}: {errors} failed answers. They score 0")
-        if name in SYSTEMS - {"always_abstain"}:
+        if name in expected - {"always_abstain"}:
             need((info["generator"], info["generator_revision"]) == baselines.MODELS[name.split("__")[1]], f"{name}: wrong model or revision")
             need(info.get("hardware") and info.get("server"), f"{name}: hardware or server is missing")
             need(speed.gpu_type(info.get("gpu")), f"{name}: made on {info.get('gpu')}, not on one of {speed.GPUS}")
@@ -90,7 +97,7 @@ def results() -> None:
         notices.append(f"{board['suspect_unanswerable']} unanswerable questions may have an answer in the corpus. See the last table of LEADERBOARD.md")
     row = {r["system"]: r for r in board["systems"]}
     need(row["always_abstain"]["primary"] == 0.25, "always_abstain must score 0.25")
-    for g in baselines.GENERATORS:
+    for g in generators():
         oracle, closed = row[f"oracle__{g}"], row[f"closed_book__{g}"]
         need(oracle["recall_at_5"] == 1.0 and closed["recall_at_5"] == 0.0, f"{g}: oracle recall must be 1 and closed-book recall 0")
         if oracle["primary"] <= closed["primary"]:
@@ -115,7 +122,7 @@ def speeds() -> None:
     rows = json.loads((folder / "retrieval.json").read_text(encoding="utf-8"))["rows"]
     need({(r["retriever"]) for r in rows} == set(speed.SEARCHERS) and len(rows) == len(speed.SEARCHERS) * len(speed.FRACTIONS), "speed: retrieval measurements are incomplete")
     used: set[str] = set()
-    for g in baselines.GENERATORS:
+    for g in generators():
         info = json.loads((folder / f"{g}.json").read_text(encoding="utf-8"))
         rows = info["rows"]
         need(speed.gpu_type(info.get("gpu")), f"speed: {g} was measured on {info.get('gpu')}, not on one of {speed.GPUS}")
