@@ -90,9 +90,10 @@ def _build_entailment_backend(
     judge: JudgeClient | DualJudgeConsensus | None,
     *,
     unit_lexicon: dict[str, Any] | None = None,
+    entity_lexicon: dict[str, set[str]] | None = None,
 ) -> EntailmentBackend:
     if backend_choice == "lexical":
-        return LexicalOverlapProxyBackend(unit_lexicon=unit_lexicon)
+        return LexicalOverlapProxyBackend(unit_lexicon=unit_lexicon, entity_lexicon=entity_lexicon)
     if backend_choice == "nli":
         return NLIEntailmentBackend()
     if backend_choice == "judge":
@@ -138,10 +139,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     unit_lexicon = load_unit_lexicon(unit_lexicon_path) if unit_lexicon_path else None
 
     entailment_choice = args.entailment_backend or cfg.get("entailment_backend", "lexical")
-    entailment_backend = _build_entailment_backend(entailment_choice, judge, unit_lexicon=unit_lexicon)
-
     lexicon_path = args.entity_lexicon or cfg.get("entity_lexicon")
     entity_lexicon = load_entity_lexicon(lexicon_path) if lexicon_path else None
+    entailment_backend = _build_entailment_backend(
+        entailment_choice, judge, unit_lexicon=unit_lexicon, entity_lexicon=entity_lexicon
+    )
 
     adapters = [build_adapter(spec) for spec in cfg.get("pipelines", [])]
     runner = BenchmarkRunner(

@@ -5,6 +5,11 @@ atomic claims and classifying each claim against relevant vs. noisy retrieved ch
 - Retriever: `claim_recall`
 - Generator: `context_utilization`, `self_knowledge_rate`, `hallucination_rate`, `noise_sensitivity_rate`
 - Overall: `claim_precision`, `claim_f1`
+
+These are the `lexical_*` metrics: they always use the lexical proxy, whatever `--entailment-backend` is.
+They are inspired by RAGChecker, not equal to it. Here noise sensitivity counts claims supported only by
+non-relevant chunks (RAGChecker counts incorrect claims), and context utilization is per relevant chunk
+(RAGChecker: per reference claim). Do not compare the values with published RAGChecker numbers.
 """
 
 from __future__ import annotations
@@ -13,7 +18,9 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from rageval.metrics.citations import _deterministic_entails, split_sentences
+from rageval.metrics.citations import split_sentences
+from rageval.metrics.entailment import LexicalOverlapProxyBackend
+from rageval.metrics.ir import has_gold_relevance, is_relevant_chunk
 from rageval.metrics.rgb import is_abstention
 from rageval.schemas import EvalCase, RetrievedChunk
 
@@ -31,6 +38,7 @@ class RAGCheckerDiagnostics:
     overall_claim_f1: float | None
     num_answer_claims: int = 0
     num_reference_claims: int = 0
+    num_unverified_claims: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -49,31 +57,24 @@ def decompose_atomic_claims(text: str | None) -> list[str]:
     return claims
 
 
-def _chunk_matches_gold(chunk: RetrievedChunk, case: EvalCase) -> bool:
-    if case.gold_chunk_ids and chunk.chunk_id in case.gold_chunk_ids:
-        return True
-    if case.gold_substrings and any(s.lower() in chunk.text.lower() for s in case.gold_substrings):
-        return True
-    return bool(
-        case.gold_sources
-        and not case.gold_substrings
-        and any(chunk.source.lower().endswith(src.lower()) for src in case.gold_sources)
-    )
-
-
 def audit_claim_diagnostics(
     answer: str,
     retrieved_chunks: list[RetrievedChunk],
     case: EvalCase,
     *,
     reference_free: bool = False,
+    entity_lexicon: dict[str, set[str]] | None = None,
+    unit_lexicon: dict[str, Any] | None = None,
 ) -> RAGCheckerDiagnostics:
     """Compute RAGChecker-aligned retriever vs. generator claim-level diagnostics."""
-    ans_claims = decompose_atomic_claims(answer)
+    entails = LexicalOverlapProxyBackend(entity_lexicon=entity_lexicon, unit_lexicon=unit_lexicon).entails
+    # Abstentions assert nothing, so they are neither scored nor counted in a denominator (K3)
+    all_claims = decompose_atomic_claims(answer)
+    ans_claims = [c for c in all_claims if not is_abstention(c)]
     ref_text = None if reference_free else case.reference_answer
     ref_claims = decompose_atomic_claims(ref_text)
 
-    if not ans_claims and not ref_claims:
+    if not all_claims and not ref_claims:
         return RAGCheckerDiagnostics(
             retriever_claim_recall=None,
             generator_context_utilization=None,
@@ -84,8 +85,8 @@ def audit_claim_diagnostics(
             overall_claim_f1=None,
         )
 
-    has_gold = bool(case.gold_chunk_ids or case.gold_substrings or case.gold_sources)
-    relevant_chunks = [c for c in retrieved_chunks if _chunk_matches_gold(c, case)] if has_gold else list(retrieved_chunks)
+    has_gold = has_gold_relevance(case)
+    relevant_chunks = [c for c in retrieved_chunks if is_relevant_chunk(c, case)] if has_gold else list(retrieved_chunks)
     noisy_chunks = [c for c in retrieved_chunks if c not in relevant_chunks] if has_gold else []
 
     # 1. Retriever Claim Recall: fraction of reference claims supported by retrieved chunks
@@ -94,7 +95,7 @@ def audit_claim_diagnostics(
         supported_ref = sum(
             1
             for rc in ref_claims
-            if any(_deterministic_entails(rc, c.text) for c in retrieved_chunks)
+            if any(entails(rc, c.text) is True for c in retrieved_chunks)
         )
         retriever_claim_recall = round(supported_ref / len(ref_claims), 4)
 
@@ -104,7 +105,7 @@ def audit_claim_diagnostics(
         used_rel = sum(
             1
             for c in relevant_chunks
-            if any(_deterministic_entails(ac, c.text) for ac in ans_claims)
+            if any(entails(ac, c.text) is True for ac in ans_claims)
         )
         context_utilization = round(used_rel / len(relevant_chunks), 4)
 
@@ -114,15 +115,15 @@ def audit_claim_diagnostics(
             retriever_claim_recall=retriever_claim_recall,
             generator_context_utilization=0.0 if relevant_chunks else None,
             generator_self_knowledge_rate=None,
-            generator_hallucination_rate=None,
-            generator_noise_sensitivity_rate=None,
+            generator_hallucination_rate=0.0 if all_claims else None,  # pure abstention invents nothing
+            generator_noise_sensitivity_rate=0.0 if all_claims else None,
             overall_claim_precision=0.0 if ref_claims else None,
             overall_claim_f1=0.0 if ref_claims else None,
             num_answer_claims=0,
             num_reference_claims=len(ref_claims),
         )
 
-    n_ans = len(ans_claims)
+    n_unverified = 0
     entailed_by_any_ctx = 0
     entailed_by_noise_only = 0
     correct_claims = 0
@@ -130,18 +131,20 @@ def audit_claim_diagnostics(
     hallucinated_claims = 0
 
     for ac in ans_claims:
-        if is_abstention(ac):
-            # Clean abstentions are not hallucinations or noise-induced claims
-            continue
-        in_rel = any(_deterministic_entails(ac, c.text) for c in relevant_chunks)
-        in_noise = any(_deterministic_entails(ac, c.text) for c in noisy_chunks)
+        rel_verdicts = [entails(ac, c.text) for c in relevant_chunks]
+        noise_verdicts = [entails(ac, c.text) for c in noisy_chunks]
+        in_rel = any(v is True for v in rel_verdicts)
+        in_noise = any(v is True for v in noise_verdicts)
         in_ctx = in_rel or in_noise
+        if not in_ctx and None in rel_verdicts + noise_verdicts:
+            n_unverified += 1  # The proxy cannot tell: neither supported nor hallucinated
+            continue
         if in_ctx:
             entailed_by_any_ctx += 1
         if in_noise and not in_rel:
             entailed_by_noise_only += 1
 
-        in_ref = bool(ref_claims) and any(_deterministic_entails(ac, rc) for rc in ref_claims)
+        in_ref = any(entails(ac, rc) is True for rc in ref_claims)
         if in_ref:
             correct_claims += 1
             if not in_ctx:
@@ -149,17 +152,22 @@ def audit_claim_diagnostics(
         elif not in_ctx:
             hallucinated_claims += 1
 
-    self_knowledge_rate = round(self_knowledge_claims / n_ans, 4) if ref_claims else None
-    hallucination_rate = round(hallucinated_claims / n_ans, 4)
-    noise_sensitivity_rate = round(entailed_by_noise_only / n_ans, 4) if noisy_chunks else 0.0
+    n_scored = len(ans_claims) - n_unverified
+
+    def _rate(count: int) -> float | None:
+        return round(count / n_scored, 4) if n_scored else None
+
+    self_knowledge_rate = _rate(self_knowledge_claims) if ref_claims else None
+    hallucination_rate = _rate(hallucinated_claims)
+    noise_sensitivity_rate = _rate(entailed_by_noise_only) if noisy_chunks else 0.0
 
     claim_precision: float | None = None
     claim_f1: float | None = None
-    if ref_claims:
-        claim_precision = round(correct_claims / n_ans, 4)
+    if ref_claims and n_scored:
+        claim_precision = round(correct_claims / n_scored, 4)
         # Recall of reference claims actually captured in the answer
         ans_ref_recall = (
-            sum(1 for rc in ref_claims if any(_deterministic_entails(rc, ac) for ac in ans_claims))
+            sum(1 for rc in ref_claims if any(entails(rc, ac) is True for ac in ans_claims))
             / len(ref_claims)
         )
         if claim_precision + ans_ref_recall > 0:
@@ -175,6 +183,7 @@ def audit_claim_diagnostics(
         generator_noise_sensitivity_rate=noise_sensitivity_rate,
         overall_claim_precision=claim_precision,
         overall_claim_f1=claim_f1,
-        num_answer_claims=n_ans,
+        num_answer_claims=len(ans_claims),
         num_reference_claims=len(ref_claims),
+        num_unverified_claims=n_unverified,
     )

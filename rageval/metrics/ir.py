@@ -7,9 +7,28 @@ at its first retrieved rank) and supports TREC-style graded `qrels` and page-lev
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 
 from rageval.schemas import EvalCase, RetrievedChunk
+
+
+def term_pattern(term: str) -> str:
+    """Regex source that matches `term` only as a whole word or number."""
+    return rf"(?<!\w)(?<!\d[.,]){re.escape(term.strip())}(?!\w)(?![.,]\d)"
+
+
+def contains_term(text: str, term: str) -> bool:
+    """Case-insensitive whole-term match: "45 Gy" is not in "145 Gy", "BED" is not in "embedding" (K4)."""
+    return bool(term.strip()) and bool(re.search(term_pattern(term), text, re.IGNORECASE))
+
+
+def has_gold_relevance(case: EvalCase) -> bool:
+    return bool(_ideal_relevance_grades(case))
+
+
+def is_relevant_chunk(chunk: RetrievedChunk, case: EvalCase) -> bool:
+    return bool(_chunk_matching_targets(chunk, case))
 
 
 def _chunk_matching_targets(chunk: RetrievedChunk, case: EvalCase) -> list[tuple[str, float]]:
@@ -44,10 +63,9 @@ def _chunk_matching_targets(chunk: RetrievedChunk, case: EvalCase) -> list[tuple
         return matches
 
     if case.gold_substrings:
-        lower_text = chunk.text.lower()
         for sub in case.gold_substrings:
             sub_l = sub.lower()
-            if sub_l in lower_text:
+            if contains_term(chunk.text, sub_l):
                 matches.append((f"sub:{sub_l}", 1.0))
         return matches
 

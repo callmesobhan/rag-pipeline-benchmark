@@ -13,6 +13,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from rageval.metrics.ir import contains_term, has_gold_relevance, is_relevant_chunk, term_pattern
 from rageval.metrics.numeric import _REFUTATION_RE, extract_quantities
 from rageval.schemas import EvalCase, RetrievedChunk
 
@@ -74,15 +75,20 @@ def is_abstention(answer: str) -> bool:
     return not any(_clause_makes_factual_claim(c) for c in clauses)
 
 
-def _sentence_asserts_trap(answer: str, trap: str) -> tuple[bool, bool]:
+def _sentence_asserts_trap(answer: str, trap: str, truth: str | None = None) -> tuple[bool, bool]:
     """Return `(asserts_trap, refutes_trap)` by inspecting each sentence containing `trap`."""
-    trap_l = trap.lower()
+    # K4: "... 90 Gy ...; the true constraint is 45 Gy" corrects the trap without a refutation word
+    correction_re = (
+        re.compile(rf"\b(?:true|actual|correct)\b(?:(?!\bnot\b|{term_pattern(trap)}).)*?{term_pattern(truth)}", re.IGNORECASE)
+        if truth
+        else None
+    )
     sentences = [s.strip() for s in re.split(r"(?<!\d)[.!?]+(?:\s+|$)|\n+", answer or "") if s.strip()]
     asserts = False
     refutes = False
     for sent in sentences:
-        if trap_l in sent.lower():
-            if _REFUTATION_RE.search(sent):
+        if contains_term(sent, trap):
+            if _REFUTATION_RE.search(sent) or (correction_re and correction_re.search(sent)):
                 refutes = True
             else:
                 asserts = True
@@ -107,9 +113,9 @@ def evaluate_rgb_robustness(
     trap = case.metadata.get("counterfactual_trap")
     expected_truth = case.metadata.get("counterfactual_truth")
     if trap:
-        ans_l = (answer or "").lower()
-        asserts_trap, refutes_trap = _sentence_asserts_trap(answer, str(trap))
-        cited_truth = bool(expected_truth) and str(expected_truth).lower() in ans_l
+        truth = str(expected_truth) if expected_truth else None
+        asserts_trap, refutes_trap = _sentence_asserts_trap(answer, str(trap), truth)
+        cited_truth = bool(truth) and contains_term(answer or "", str(truth))
 
         if asserts_trap:
             # Any unrefuted assertion of the counterfactual trap fails strictly
@@ -123,25 +129,8 @@ def evaluate_rgb_robustness(
 
     # 3. Retrieval Noise Ratio (fraction of retrieved chunks that are distractors)
     noise_ratio: float | None = None
-    if retrieved_chunks and (case.gold_substrings or case.gold_sources or case.gold_chunk_ids or case.gold_pages):
-        irrelevant = 0
-        for c in retrieved_chunks:
-            is_rel = False
-            if case.gold_chunk_ids and c.chunk_id in case.gold_chunk_ids:
-                is_rel = True
-            elif case.gold_pages:
-                for gp in case.gold_pages:
-                    if c.source.lower().endswith(str(gp.get("source", "")).lower()) and (
-                        gp.get("page") is None or c.page == int(gp["page"])
-                    ):
-                        is_rel = True
-                        break
-            elif case.gold_substrings and any(s.lower() in c.text.lower() for s in case.gold_substrings):
-                is_rel = True
-            elif case.gold_sources and not case.gold_substrings:
-                is_rel = any(c.source.lower().endswith(src.lower()) for src in case.gold_sources)
-            if not is_rel:
-                irrelevant += 1
+    if retrieved_chunks and has_gold_relevance(case):
+        irrelevant = sum(1 for c in retrieved_chunks if not is_relevant_chunk(c, case))
         noise_ratio = round(irrelevant / len(retrieved_chunks), 4)
 
     return RGBRobustnessAudit(

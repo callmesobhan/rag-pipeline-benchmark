@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -247,6 +248,7 @@ class NumericQuantity:
     anaphoric_unresolved: bool = False
     bound_entities: frozenset[str] = frozenset()
     attribute_tokens: frozenset[str] = frozenset()
+    study_group: str | None = None  # K1: "intervention" / "control" when stated unambiguously
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -511,6 +513,81 @@ def _canonical_entities(ctx: str, lexicon: dict[str, set[str]] | None = None) ->
 def _entities_match(a: NumericQuantity, b: NumericQuantity) -> bool:
     """B2.3 + E2b: Require BOTH quantities to have bound lexicon entities AND intersect."""
     return bool(a.bound_entities and b.bound_entities and (a.bound_entities & b.bound_entities))
+
+
+_GROUP_NOUN = r"(?:groups?|arms?|patients?|cohorts?|subjects?|men)"
+_SPACER = r"(?:spacers?|hydrogel|spaceoar|balloon)"
+_STUDY_GROUP_RE = re.compile(
+    rf"(?P<control>\b(?:non-?|no[- ]|without\s+(?:an?\s+|the\s+)?(?:\w+\s+)?){_SPACER}\b(?:\s+{_GROUP_NOUN}\b)?"
+    rf"|\b(?:control|placebo)\s+{_GROUP_NOUN}\b|(?<=\bin\s)controls\b|(?<=\bthan\s)controls\b|(?<=\bwith\s)controls\b"
+    rf"|(?<=\bto\s)controls\b|(?<=\bvs\s)controls\b|(?<=\bversus\s)controls\b|(?<=\bthe\s)controls\b"
+    rf"|(?<=\bthan\s)control\b|(?<=\bvs\s)control\b|(?<=\bversus\s)control\b)"
+    rf"|(?P<intervention>\b(?:{_SPACER}|treatment|intervention|experimental)\s+(?:\w+\s+)?{_GROUP_NOUN}\b"
+    rf"|\b(?:with|received|receiving)\s+(?:an?\s+|the\s+)?(?:\w+\s+)?{_SPACER}\b"
+    rf"|\b{_SPACER}(?=\s+(?:and|or|vs\.?|versus)\s+(?:the\s+)?control))",
+    re.IGNORECASE,
+)
+_GROUP_SEGMENT_RE = re.compile(r";|\n|\b(?:while|whereas|but)\b|[.!?](?=\s|$)", re.IGNORECASE)
+_COMPARISON_RE = re.compile(r"\b(?:vs|versus|than|compared\s+(?:with|to)|relative\s+to|unlike)\b", re.IGNORECASE)
+_LEADING_COMPARISON_RE = re.compile(
+    r"\b(?:compared\s+(?:with|to)|relative\s+to|unlike|than|vs\.?|versus)\s+(?:(?:the|a|an|in)\s+)*$", re.IGNORECASE
+)
+
+
+def _group_mentions(text: str) -> list[tuple[int, str]]:
+    return [(m.start(), str(m.lastgroup)) for m in _STUDY_GROUP_RE.finditer(text)]
+
+
+def _single_group(text: str) -> str | None:
+    groups = {g for _, g in _group_mentions(text)}
+    return groups.pop() if len(groups) == 1 else None
+
+
+def _subject_group(text: str) -> str | None:
+    """First group mentioned that is not the reference side of a comparison (`than X`, `compared with X`)."""
+    for pos, group in _group_mentions(text):
+        if not _LEADING_COMPARISON_RE.search(text[:pos]):
+            return group
+    return None
+
+
+def _groups_compatible(a: NumericQuantity, b: NumericQuantity) -> bool:
+    """K1: Conflict only when both quantities are bound to different study groups."""
+    return a.study_group is None or b.study_group is None or a.study_group == b.study_group
+
+
+def _assign_study_groups(
+    text: str, quantities: list[NumericQuantity], spans: list[tuple[int, int]]
+) -> None:
+    """K1: Bind quantities to a study group only where the wording is unambiguous; otherwise leave None."""
+    if not _STUDY_GROUP_RE.search(text):
+        return
+    # Abbreviation periods ("vs.") are not segment ends
+    cuts = [0]
+    for m in _GROUP_SEGMENT_RE.finditer(text):
+        if m.group(0) == "." and _SENTENCE_ABBR_RE.search(text[: m.start()]):
+            continue
+        cuts.append(m.end())
+    cuts.append(len(text) + 1)
+    items = sorted(zip(spans, quantities, strict=True), key=lambda it: it[0])
+    for lo, hi in pairwise(cuts):
+        segment = text[lo:hi]
+        mentions = _group_mentions(segment)
+        if not mentions:
+            continue
+        by_dim: dict[str, list[NumericQuantity]] = {}
+        for (start, _), q in items:
+            if lo <= start < hi:
+                by_dim.setdefault(q.dimension, []).append(q)
+        groups = [g for _, g in mentions]
+        for qs in by_dim.values():
+            if len(set(groups)) == 1:
+                if len(qs) == 1 or not _COMPARISON_RE.search(segment):
+                    for q in qs:
+                        q.study_group = groups[0]
+            elif len(groups) == 2 and len(qs) == 2 and not _LEADING_COMPARISON_RE.search(segment[: mentions[0][0]]):
+                for q, group in zip(qs, groups, strict=True):
+                    q.study_group = group
 
 
 def _comparators_compatible(ans_comp: str, gold_comp: str) -> bool:
@@ -855,6 +932,7 @@ def _extract_quantities_with_spans(
             )
         )
 
+    _assign_study_groups(text, found, occupied_spans)
     return found, occupied_spans
 
 
@@ -912,7 +990,7 @@ def _quantities_match(
     *,
     require_entity_compat: bool = True,
 ) -> bool:
-    if a.dimension != b.dimension:
+    if a.dimension != b.dimension or not _groups_compatible(a, b):
         return False
     if require_entity_compat and not _entities_match(a, b):
         return False
@@ -927,6 +1005,8 @@ def _exact_dose_value_match(
     require_entity_compat: bool = True,
 ) -> bool:
     if a.dimension not in _COMPATIBLE_DOSE_DIMS or b.dimension not in _COMPATIBLE_DOSE_DIMS:
+        return False
+    if not _groups_compatible(a, b):
         return False
     if require_entity_compat and not _entities_match(a, b):
         return False
@@ -1038,6 +1118,7 @@ def _evaluate_gold_facts_detailed(
                     comparator=fact.comparator,
                     bound_entities=fact_entities,
                     attribute_tokens=frozenset(_attribute_tokens(fact_ctx)),
+                    study_group=_single_group(fact_ctx),
                 ),
             )
         )
@@ -1067,7 +1148,7 @@ def _evaluate_gold_facts_detailed(
             )
             if not same_dim:
                 continue
-            if not _entities_match(aq, fact_q):
+            if not _entities_match(aq, fact_q) or not _groups_compatible(aq, fact_q):
                 continue
             entity_dim_matched_indices.append(idx)
             if _values_match(aq, fact_q, rel_tol=fact.tolerance) and _comparators_compatible(
@@ -1243,6 +1324,7 @@ def audit_numeric_fidelity(
             for ev in verification_pool
             if ev.dimension == q.dimension
             and _entities_match(q, ev)
+            and _groups_compatible(q, ev)
         ]
         if same_dim_pos:
             best_conflict = min(same_dim_pos, key=lambda ev: abs(ev.canonical_value - q.canonical_value))

@@ -34,6 +34,7 @@ class PairwiseMetricComparison:
     min_attainable_p: float
     underpowered_at_05: bool
     significant_at_05: bool
+    holm_family_size: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -81,13 +82,13 @@ def _sample_covariance(xs: list[float], ys: list[float]) -> float:
 
 
 def paired_cohens_dz(scores_a: list[float], scores_b: list[float]) -> float | None:
-    """Paired standardized effect size Cohen's d_z = mean(diff) / sd(diff)."""
+    """Paired standardized effect size Cohen's d_z = mean(diff) / sd(diff); `None` if undefined (sd = 0, mean != 0)."""
     if len(scores_a) != len(scores_b) or len(scores_a) < 2:
         return None
     diffs = [b - a for a, b in zip(scores_a, scores_b, strict=False)]
     sd = math.sqrt(_sample_variance(diffs))
     if math.isclose(sd, 0.0, abs_tol=1e-12):
-        return 0.0
+        return 0.0 if math.isclose(sum(diffs), 0.0, abs_tol=1e-12) else None
     return round((sum(diffs) / len(diffs)) / sd, 4)
 
 
@@ -119,6 +120,20 @@ def paired_bootstrap_ci(
     return (round(observed, 4), round(boot_means[lo_idx], 4), round(boot_means[hi_idx], 4))
 
 
+def _nonzero_diffs(scores_a: list[float], scores_b: list[float]) -> list[float]:
+    return [
+        b - a for a, b in zip(scores_a, scores_b, strict=False) if not math.isclose(b - a, 0.0, abs_tol=1e-12)
+    ]
+
+
+def min_attainable_pvalue(scores_a: list[float], scores_b: list[float]) -> float:
+    """Smallest p the sign-flip test can return: set by the pairs that differ, not by the sample size (K2)."""
+    k = len(_nonzero_diffs(scores_a, scores_b))
+    if k == 0:
+        return 1.0
+    return 2.0 / (2**k) if k <= 12 else 1.0 / 4001.0
+
+
 def paired_permutation_pvalue(
     scores_a: list[float],
     scores_b: list[float],
@@ -126,10 +141,20 @@ def paired_permutation_pvalue(
     n_resamples: int = 4000,
     seed: int = 42,
 ) -> float:
-    """Two-sided paired sign-flip permutation test p-value for `(b - a)`."""
+    """Two-sided paired sign-flip permutation test p-value for `(b - a)`, rounded for display."""
+    return round(_permutation_pvalue(scores_a, scores_b, n_resamples=n_resamples, seed=seed), 4)
+
+
+def _permutation_pvalue(
+    scores_a: list[float], scores_b: list[float], *, n_resamples: int = 4000, seed: int = 42
+) -> float:
+    """Unrounded: rounding before Holm multiplies the rounding error by the family size."""
     if len(scores_a) != len(scores_b) or not scores_a:
         raise ValueError("scores_a and scores_b must be non-empty and equal length")
-    diffs = [b - a for a, b in zip(scores_a, scores_b, strict=False)]
+    # Zero differences are unaffected by sign flips: enumerate or sample only the pairs that differ
+    diffs = _nonzero_diffs(scores_a, scores_b)
+    if not diffs:
+        return 1.0
     n = len(diffs)
     observed = abs(sum(diffs) / n)
     if math.isclose(observed, 0.0, abs_tol=1e-12):
@@ -145,7 +170,7 @@ def paired_permutation_pvalue(
                 s += diffs[i] if (mask & (1 << i)) else -diffs[i]
             if abs(s / n) >= observed - 1e-12:
                 extreme += 1
-        return round(extreme / total, 4)
+        return extreme / total
 
     rng = random.Random(seed)
     extreme = 0
@@ -153,20 +178,22 @@ def paired_permutation_pvalue(
         s = sum(d if rng.getrandbits(1) else -d for d in diffs)
         if abs(s / n) >= observed - 1e-12:
             extreme += 1
-    return round((extreme + 1) / (n_resamples + 1), 4)
+    return (extreme + 1) / (n_resamples + 1)
 
 
 def wilcoxon_signed_rank_pvalue(scores_a: list[float], scores_b: list[float]) -> float | None:
     """Two-sided Wilcoxon signed-rank test p-value (uses scipy if available, else tie-corrected normal approx).
 
-    Returns `None` when fewer than 5 non-zero pairs exist without scipy (never silently substitutes
+    Returns `None` when fewer than 5 non-zero pairs exist, with or without scipy (never silently substitutes
     a permutation p-value under the Wilcoxon label — P2-2).
     """
     if len(scores_a) != len(scores_b) or not scores_a:
         return None
-    diffs = [b - a for a, b in zip(scores_a, scores_b, strict=False) if not math.isclose(b - a, 0.0, abs_tol=1e-12)]
+    diffs = _nonzero_diffs(scores_a, scores_b)
     if not diffs:
         return 1.0
+    if len(diffs) < 5:
+        return None
 
     try:
         from scipy.stats import wilcoxon  # type: ignore[import-not-found]
@@ -177,9 +204,6 @@ def wilcoxon_signed_rank_pvalue(scores_a: list[float], scores_b: list[float]) ->
         pass
 
     n = len(diffs)
-    if n < 5:
-        return None
-
     abs_indexed = sorted(enumerate(abs(d) for d in diffs), key=lambda x: x[1])
     ranks = [0.0] * n
     tie_correction = 0.0
@@ -207,7 +231,11 @@ def wilcoxon_signed_rank_pvalue(scores_a: list[float], scores_b: list[float]) ->
 
 
 def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
-    """Apply Holm–Bonferroni step-down familywise error-rate correction."""
+    """Apply Holm–Bonferroni step-down familywise error-rate correction, rounded for display."""
+    return [round(p, 4) for p in _holm_adjust(p_values)]
+
+
+def _holm_adjust(p_values: list[float]) -> list[float]:
     m = len(p_values)
     if m == 0:
         return []
@@ -217,7 +245,7 @@ def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
     for rank, (orig_idx, p) in enumerate(indexed):
         adj = min(1.0, p * (m - rank))
         running_max = max(running_max, adj)
-        adjusted[orig_idx] = round(running_max, 4)
+        adjusted[orig_idx] = running_max
     return adjusted
 
 
@@ -264,9 +292,9 @@ def compare_two_pipelines(
 
         n_p = len(paired_a)
         mean_diff, ci_lo, ci_hi = paired_bootstrap_ci(paired_a, paired_b, seed=seed)
-        perm_p = paired_permutation_pvalue(paired_a, paired_b, seed=seed)
+        perm_p = _permutation_pvalue(paired_a, paired_b, seed=seed)
         wilc_p = wilcoxon_signed_rank_pvalue(paired_a, paired_b)
-        min_p = round(2.0 / (2**n_p), 4) if n_p <= 12 else round(1.0 / 4001.0, 4)
+        min_p = min_attainable_pvalue(paired_a, paired_b)
 
         n_err_a = sum(1 for cid in shared_ids if by_case_a[cid].status != "ok")
         n_err_b = sum(1 for cid in shared_ids if by_case_b[cid].status != "ok")
@@ -290,15 +318,25 @@ def compare_two_pipelines(
                 holm_adjusted_p_value=None,
                 wilcoxon_p_value=wilc_p,
                 min_attainable_p=min_p,
-                underpowered_at_05=(min_p >= 0.05),
+                underpowered_at_05=True,
                 significant_at_05=False,
             )
         )
 
-    holm_ps = holm_bonferroni_adjust([r.permutation_p_value for r in raw_results])
-    for comp, hp in zip(raw_results, holm_ps, strict=False):
-        comp.holm_adjusted_p_value = hp
-        comp.significant_at_05 = (not comp.underpowered_at_05) and (hp < 0.05)
+    # K2: A metric whose pairs never differ has p = 1 whatever happens, so it is not a test and
+    # must not enlarge the Holm family (it depends only on |differences|, so this is not p-hacking).
+    family = [r for r in raw_results if r.min_attainable_p < 1.0]
+    family_ps = [r.permutation_p_value for r in family]
+    for comp in raw_results:
+        comp.holm_family_size = len(family)
+    for i, (comp, hp) in enumerate(zip(family, _holm_adjust(family_ps), strict=True)):
+        best_case = _holm_adjust([*family_ps[:i], comp.min_attainable_p, *family_ps[i + 1 :]])[i]
+        comp.holm_adjusted_p_value = round(hp, 4)
+        comp.underpowered_at_05 = best_case >= 0.05
+        comp.significant_at_05 = hp < 0.05
+    for comp in raw_results:  # round only after every verdict is set
+        comp.permutation_p_value = round(comp.permutation_p_value, 4)
+        comp.min_attainable_p = round(comp.min_attainable_p, 4)
 
     return raw_results
 

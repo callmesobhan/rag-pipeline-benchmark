@@ -13,6 +13,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from rageval.metrics.ir import contains_term
 from rageval.schemas import CounterEvidenceExpectation, RetrievedChunk
 
 DEFAULT_LENGTH_BOUNDS: dict[str, tuple[int, int]] = {
@@ -93,10 +94,10 @@ def evaluate_counter_evidence(
 
     # Identify which returned items triggered any cross-entity trap (disqualified as TPs!)
     item_triggers_trap: list[bool] = [
-        any(trap_kw in r_text for trap_kw in traps) for r_text in returned_texts
+        any(contains_term(r_text, trap_kw) for trap_kw in traps) for r_text in returned_texts
     ]
     traps_triggered = sum(
-        1 for trap_kw in traps if any(trap_kw in r_text for r_text in returned_texts)
+        1 for trap_kw in traps if any(contains_term(r_text, trap_kw) for r_text in returned_texts)
     )
 
     # Match ONLY trap-free returned items to expected contradictions
@@ -105,7 +106,7 @@ def evaluate_counter_evidence(
     for r_idx, r_text in enumerate(returned_texts):
         if item_triggers_trap[r_idx]:
             continue
-        item_hits = [e_idx for e_idx, exp_kw in enumerate(expected) if exp_kw in r_text]
+        item_hits = [e_idx for e_idx, exp_kw in enumerate(expected) if contains_term(r_text, exp_kw)]
         if item_hits:
             matched_returned_as_tp.add(r_idx)
             matched_expected.update(item_hits)

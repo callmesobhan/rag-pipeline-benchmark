@@ -18,7 +18,17 @@ import re
 from typing import Any, Protocol, runtime_checkable
 
 from rageval.judges.base import JudgeClient
-from rageval.metrics.numeric import _exact_dose_value_match, _quantities_match, extract_quantities
+from rageval.metrics.numeric import (
+    _COMPATIBLE_DOSE_DIMS,
+    _STUDY_GROUP_RE,
+    NumericQuantity,
+    _groups_compatible,
+    _last_sentence_boundary,
+    _single_group,
+    _subject_group,
+    _values_match,
+    extract_quantities,
+)
 
 _BRACKET_RE = re.compile(r"\[[^\[\]]+\]")
 _PAREN_CIT_RE = re.compile(r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.?)?,?\s*\d{4}(?:,\s*p\.?\s*\d+)?\)")
@@ -119,6 +129,106 @@ def _matched_span(claim: str, aligned_clause: str) -> str:
     return aligned_clause[:end_pos] if end_pos > 0 else aligned_clause
 
 
+_UP_RE = re.compile(r"\b(?:higher|greater|larger|increas(?:e|es|ed|ing))\b(?!\s+than\s+[\d.])", re.IGNORECASE)
+_DOWN_RE = re.compile(
+    r"\b(?:lower|fewer|smaller|reduc(?:e|es|ed|ing|tion)|decreas(?:e|es|ed|ing))\b(?!\s+than\s+[\d.])", re.IGNORECASE
+)
+_OPPOSED = ({"<", "<="}, {">", ">="})
+
+
+def _has_negation(text: str) -> bool:
+    """Negation outside group labels: "without spacer" names the control group, it negates nothing."""
+    return bool(_NEGATION_RE.search(_STUDY_GROUP_RE.sub(" ", text)))
+
+
+_EFFECT_SPLIT_RE = re.compile(r";|\n|\b(?:but|while|whereas|although|though|however|without)\b", re.IGNORECASE)
+
+
+def _subject_sign(text: str) -> int:
+    """-1 if the control group is the subject; "higher than in the spacer group" implies the other group."""
+    subject = _subject_group(text)
+    if subject is None:
+        return -1 if _single_group(text) == "intervention" else 1
+    return -1 if subject == "control" else 1
+
+
+def _sentences(text: str) -> list[str]:
+    sentences: list[str] = []
+    pos = 0
+    for m in re.finditer(r"[.!?](?=\s|$)|\n", text):
+        if _last_sentence_boundary(text, m.end()) == m.end():
+            sentences.append(text[pos : m.end()])
+            pos = m.end()
+    sentences.append(text[pos:])
+    return sentences
+
+
+def _outcome_tokens(text: str) -> set[str]:
+    """Content words left once group labels, direction words and bare numbers are removed."""
+    for pattern in (_STUDY_GROUP_RE, _UP_RE, _DOWN_RE):
+        text = pattern.sub(" ", text)
+    return {t for t in content_tokens(text) if not t[0].isdigit()} - {"than", "compared", "significantly"}
+
+
+def _stated_effects(sentence: str) -> list[tuple[set[str], int]]:
+    """`(outcome words, direction)` per clause; +1 / -1 relative to the intervention group, 0 if mixed."""
+    effects: list[tuple[set[str], int]] = []
+    for clause in _EFFECT_SPLIT_RE.split(sentence):
+        parts = [clause]
+        if len(_UP_RE.findall(clause)) + len(_DOWN_RE.findall(clause)) > 1:
+            parts = re.split(r",|\band\b", clause, flags=re.IGNORECASE)
+        for part in parts:
+            up, down = bool(_UP_RE.search(part)), bool(_DOWN_RE.search(part))
+            if up or down:
+                sign = _subject_sign(part if _STUDY_GROUP_RE.search(part) else sentence)
+                effects.append((_outcome_tokens(part), 0 if up and down else (1 if up else -1) * sign))
+    return effects
+
+
+def _covers(outcome: set[str], words: set[str]) -> float:
+    """Share of the claim's outcome words present; more than half is needed to be the same outcome."""
+    share = len(outcome & words) / len(outcome) if outcome else 0.0
+    return share if share > 0.5 else 0.0
+
+
+def _numeric_direction(quantities: list[NumericQuantity]) -> int:
+    """Direction implied by exactly one intervention/control pair of the same dimension, else 0."""
+    pairs = [
+        (a.canonical_value, b.canonical_value)
+        for a in quantities
+        for b in quantities
+        if a.study_group == "intervention" and b.study_group == "control" and a.dimension == b.dimension
+    ]
+    if len(pairs) != 1:
+        return 0
+    a_val, b_val = pairs[0]
+    return (a_val > b_val) - (a_val < b_val)
+
+
+def _source_direction(outcome: set[str], premise: str, unit_lexicon: dict[str, Any] | None) -> int:
+    """Direction the source gives for this outcome: its wording first, else its number pair; 0 if unclear."""
+    sentences = _sentences(premise)
+    for effects in (
+        [e for s in sentences for e in _stated_effects(s)],
+        [
+            (_outcome_tokens(s), d)
+            for s in sentences
+            if (d := _numeric_direction(extract_quantities(s, unit_lexicon=unit_lexicon)))
+        ],
+    ):
+        best = max((_covers(outcome, words) for words, _ in effects), default=0.0)
+        if best:
+            found = {d for words, d in effects if _covers(outcome, words) == best}
+            return found.pop() if len(found) == 1 else 0
+    return 0
+
+
+def _comparator_conflict(claim_comp: str, premise_comp: str) -> bool:
+    """`<` vs `>` always conflict; a claimed `>` also needs more than a plain `=` in the premise."""
+    lt, gt = _OPPOSED
+    return (claim_comp in lt and premise_comp in gt) or (claim_comp in gt and premise_comp not in gt)
+
+
 class LexicalOverlapProxyBackend:
     """Fast offline deterministic proxy: matched-span negation guard, numbers, and lexical overlap.
 
@@ -132,17 +242,21 @@ class LexicalOverlapProxyBackend:
         overlap_threshold: float = 0.45,
         *,
         unit_lexicon: dict[str, Any] | None = None,
+        entity_lexicon: dict[str, set[str]] | None = None,
     ) -> None:
         self.overlap_threshold = overlap_threshold
+        self.entity_lexicon = entity_lexicon
         self.unit_lexicon = unit_lexicon
 
     def config(self) -> dict[str, Any]:
         return {
             "overlap_threshold": self.overlap_threshold,
             "unit_lexicon_sha256": _canonical_sha256(self.unit_lexicon),
+            "entity_lexicon_sha256": _canonical_sha256(self.entity_lexicon),
         }
 
     def entails(self, claim: str, premise: str) -> bool | None:
+        """True / False, or `None` when the proxy cannot tell (K1: other entity, or unstated direction)."""
         claim_clean = strip_citations(claim)
         premise_clean = strip_citations(premise)
         if not claim_clean or not premise_clean:
@@ -151,28 +265,53 @@ class LexicalOverlapProxyBackend:
         # B1 + C4: Compare negation polarity between claim and the matched span of the aligned clause only
         aligned_clause = select_aligned_clause(claim_clean, premise_clean)
         span = _matched_span(claim_clean, aligned_clause)
-        claim_neg = bool(_NEGATION_RE.search(claim_clean))
-        clause_neg = bool(_NEGATION_RE.search(span))
+        claim_neg = _has_negation(claim_clean)
+        clause_neg = _has_negation(span)
         if claim_neg != clause_neg:
             return False
 
-        claim_quantities = extract_quantities(claim_clean, unit_lexicon=self.unit_lexicon)
+        unverified = False
+        claim_quantities = extract_quantities(
+            claim_clean, entity_lexicon=self.entity_lexicon, unit_lexicon=self.unit_lexicon
+        )
         if claim_quantities:
-            premise_quantities = extract_quantities(premise_clean, unit_lexicon=self.unit_lexicon)
+            premise_quantities = extract_quantities(
+                premise_clean, entity_lexicon=self.entity_lexicon, unit_lexicon=self.unit_lexicon
+            )
             for q in claim_quantities:
-                if not any(
-                    _quantities_match(q, pq, require_entity_compat=False)
-                    or _exact_dose_value_match(q, pq, require_entity_compat=False)
+                candidates = [
+                    pq
                     for pq in premise_quantities
-                ):
+                    if (
+                        q.dimension == pq.dimension
+                        or (q.dimension in _COMPATIBLE_DOSE_DIMS and pq.dimension in _COMPATIBLE_DOSE_DIMS)
+                    )
+                    and _values_match(q, pq)
+                    and _groups_compatible(q, pq)
+                    and not _comparator_conflict(q.comparator, pq.comparator)
+                ]
+                if not candidates:
                     return False
+                if all(
+                    q.bound_entities and pq.bound_entities and not (q.bound_entities & pq.bound_entities)
+                    for pq in candidates
+                ):
+                    unverified = True
 
         c_toks = content_tokens(claim_clean)
         if not c_toks:
             return True
         p_toks = content_tokens(premise_clean)
-        overlap = len(c_toks & p_toks) / len(c_toks)
-        return overlap >= self.overlap_threshold
+        if len(c_toks & p_toks) / len(c_toks) < self.overlap_threshold:
+            return False
+
+        for outcome, claim_dir in _stated_effects(claim_clean):
+            source_dir = _source_direction(outcome, premise_clean, self.unit_lexicon)
+            if claim_dir and source_dir == -claim_dir:
+                return False
+            if not claim_dir or not source_dir:
+                unverified = True
+        return None if unverified else True
 
 
 class NLIEntailmentBackend:

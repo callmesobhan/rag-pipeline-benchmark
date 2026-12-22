@@ -172,7 +172,9 @@ def render_markdown_report(result: BenchmarkResult) -> str:
         )
         for comp in result.pairwise_comparisons:
             ci_str = f"[{comp.ci95_low:+.3f}, {comp.ci95_high:+.3f}]"
-            if comp.underpowered_at_05:
+            if comp.min_attainable_p >= 1.0:
+                sig_str = "NOT TESTED (no pair differs)"
+            elif comp.underpowered_at_05:
                 sig_str = f"UNDERPOWERED (min p={comp.min_attainable_p:.4f})"
             elif comp.significant_at_05:
                 sig_str = "YES (Holm<0.05)"
@@ -268,7 +270,9 @@ def render_html_report(result: BenchmarkResult) -> str:
 
     comp_rows: list[str] = []
     for comp in result.pairwise_comparisons:
-        if comp.underpowered_at_05:
+        if comp.min_attainable_p >= 1.0:
+            badge = "<span class='warn'>NOT TESTED (no pair differs)</span>"
+        elif comp.underpowered_at_05:
             badge = f"<span class='warn'>UNDERPOWERED (min p={comp.min_attainable_p:.4f})</span>"
         elif comp.significant_at_05:
             badge = "<span class='sig'>YES</span>"

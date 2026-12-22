@@ -534,7 +534,7 @@ class BenchmarkRunner:
         self.entity_lexicon = entity_lexicon
         self.unit_lexicon = unit_lexicon
         self.entailment_backend = entailment_backend or LexicalOverlapProxyBackend(
-            unit_lexicon=unit_lexicon
+            unit_lexicon=unit_lexicon, entity_lexicon=entity_lexicon
         )
         self.reference_free = reference_free
         self.seed = seed
@@ -660,6 +660,8 @@ class BenchmarkRunner:
             response.retrieved_chunks,
             case,
             reference_free=self.reference_free,
+            entity_lexicon=self.entity_lexicon,
+            unit_lexicon=self.unit_lexicon,
         )
         rgb_audit = evaluate_rgb_robustness(
             response.answer,
@@ -709,6 +711,11 @@ class BenchmarkRunner:
 
         diagnostics: dict[str, Any] = {
             "entailment_backend": self.entailment_backend.name,
+            "effective_recall_base": (
+                "holistic_context_recall"
+                if judge_metrics.get("holistic_context_recall") is not None
+                else "recall_at_5"
+            ),
             "numeric": num_audit.to_dict(),
             "citations": cit_audit.to_dict(),
             "counter_evidence": ce_audit.to_dict(),
