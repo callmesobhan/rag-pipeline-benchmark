@@ -27,6 +27,27 @@ It combines:
 
 ---
 
+## 🏁 RAG Pipeline Benchmark v1
+
+800 test questions over one shared corpus, in four groups: multi-hop, yes/no research questions, calculations, and questions with no answer in the corpus. The primary score uses exact rules only, with no AI judge.
+
+- [What it measures, how to submit, and its limits](docs/BENCHMARK_V1.md)
+- [Data card](docs/DATA_CARD_V1.md)
+- [Leaderboard with 13 reference systems](benchmark/v1/LEADERBOARD.md)
+- [Automatic checks compared with human labels](benchmark/v1/VALIDATION.md)
+- [Speed and memory](benchmark/v1/SPEED.md)
+
+```bash
+pip install -e ".[bench,dev]"
+python -m rageval.bench build     # rebuild the data and check them against the frozen hashes
+python -m rageval.bench score     # recompute the leaderboard from the archived predictions
+python tools/release_check.py     # check the whole release
+```
+
+Status: public release, not peer reviewed. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
+
+---
+
 ## 🏗️ Evaluation Architecture
 
 ```mermaid
@@ -188,6 +209,15 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 
 ## 🚨 Breaking Changes
 
+- **Version 1.0.0 changes scores. Rescore both sides of any comparison:**
+  - `citation_recall` counts an uncited factual sentence as 0, as ALCE does. `citation_f1` changes with it.
+  - Judge scores outside 0 to 1, `NaN` and `true`/`false` are rejected and no longer clamped.
+  - nDCG reaches 1.0 when one passage holds several gold targets.
+  - File names in `qrels` ignore upper and lower case. Duplicate `case_id` values are an error.
+  - Refusal detection uses new rules.
+  - Holm correction covers every metric of every pipeline pair in a run. `metadata.cluster_id` groups related questions into one observation.
+  - Reports show experimental metrics in a separate table.
+
 - **`OpenAICompatRAGAdapter` requires the retrieved-chunks field by default (`require_chunks=True`)**: HTTP responses that omit `message.retrieved_chunks`, `retrieved_chunks`, and `citations` now raise `AdapterContractError` (recorded as `status="error"` by the runner) instead of silently scoring retrieval and citations on an empty chunk list. Pass `require_chunks=False` to opt out with a `NO_RETRIEVED_CHUNKS_RETURNED` warning.
 
 ---
@@ -208,7 +238,7 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
    - Known numeric-support limits: one differing word can be missed ("lateral" against "vertical" displacement, if the rest of the sentence agrees); word order is ignored ("A exceeded B by 5 mm" also matches "B exceeded A by 5 mm"); paraphrases that share fewer than half of the words stay unverified; a wrong value that also occurs for the same organ elsewhere is reported as unverified, not as a contradiction; and the word rules are for English.
    - Sentences are split at a period followed by whitespace, except after a fixed abbreviation list (`al`, `fig`, `vs`, `e.g`, `i.e`, `p`, …); other abbreviations can still split a sentence.
    - Custom unit lexicons (`--unit-lexicon`, see [configs/unit_lexicon_finance.yaml](configs/unit_lexicon_finance.yaml)) extract currency/unit quantities with optional magnitude words (`4.2 billion USD`, `$4.2 billion`); a number followed by a magnitude word with **no** unit stays unextracted.
-4. **Starter dataset size (10 cases) & test-only corpus**: `datasets/starter_medical_physics_and_general.jsonl` is a smoke/diagnostic suite, not a powered statistical benchmark, and the bundled `datasets/corpus/` texts are test material — **not clinical guidance**. The A/B report automatically flags underpowered comparisons using the Holm-adjusted floor (when a metric's best attainable p-value after Holm correction is `>= 0.05`; metrics with no differing pair are left out of the Holm family and reported as `NOT TESTED (no pair differs)`).
+4. **Starter dataset (10 cases) & test-only corpus, not Benchmark v1**: `datasets/starter_medical_physics_and_general.jsonl` is a smoke/diagnostic suite, not a powered statistical benchmark, and the bundled `datasets/corpus/` texts are test material — **not clinical guidance**. The A/B report automatically flags underpowered comparisons using the Holm-adjusted floor (when a metric's best attainable p-value after Holm correction is `>= 0.05`; metrics with no differing pair are left out of the Holm family and reported as `NOT TESTED (no pair differs)`).
 5. **Holistic judge metrics vs. RAGAS**: `metrics/ragas_bridge.py` issues single-prompt holistic rubric queries (`holistic_*`); it does not invoke the external `ragas` package.
 6. **PPI++ validity & returned flags**: `ppi_calibrated_ci` and `ppi_paired_difference_ci` provide valid 95% CIs for the aggregate mean *only* when the human calibration set is an i.i.d. random sample from the evaluated distribution. The diagnostic flags `small_sample_warning`, `estimate_out_of_range`, and `ci_exceeds_bounds` are **returned fields** on `PPICalibratedEstimate`, not printed warnings.
 7. **Known open issues (tracked for next release)**:
@@ -224,6 +254,7 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 ## 🧪 Verification
 
 ```bash
-ruff check rageval tests
+ruff check rageval tests tools
 pytest -v
+python tools/mutation_check.py
 ```

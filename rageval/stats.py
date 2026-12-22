@@ -257,14 +257,23 @@ def compare_two_pipelines(
     *,
     metrics: list[str] | None = None,
     seed: int = 42,
+    clusters: dict[str, str] | None = None,
+    adjust: bool = True,
 ) -> list[PairwiseMetricComparison]:
-    """Compare two pipelines across shared case_ids with Holm–Bonferroni correction & power checks."""
+    """Compare two pipelines across shared case_ids with Holm–Bonferroni correction & power checks.
+
+    `clusters` maps case_id to a group of related questions. Each group counts as one observation.
+    With more than two pipelines pass `adjust=False` and call `apply_holm` once on all results.
+    """
     by_case_a = {r.case_id: r for r in records_a}
     by_case_b = {r.case_id: r for r in records_b}
     shared_ids = sorted(set(by_case_a) & set(by_case_b))
     if not shared_ids:
         return []
 
+    # Same unit as n_paired: groups of related questions when `clusters` is given
+    unit = {cid: (True, clusters[cid]) if clusters and cid in clusters else (False, cid) for cid in shared_ids}
+    n_shared = len(set(unit.values()))
     if metrics is None:
         metric_set: set[str] = set()
         for cid in shared_ids:
@@ -274,8 +283,7 @@ def compare_two_pipelines(
 
     raw_results: list[PairwiseMetricComparison] = []
     for metric in metrics:
-        paired_a: list[float] = []
-        paired_b: list[float] = []
+        grouped: dict[tuple[bool, str], list[tuple[float, float]]] = {}
         asymmetric_missing = 0
         for cid in shared_ids:
             va = by_case_a[cid].metrics.get(metric)
@@ -283,12 +291,13 @@ def compare_two_pipelines(
             a_ok = isinstance(va, (int, float))
             b_ok = isinstance(vb, (int, float))
             if a_ok and b_ok:
-                paired_a.append(float(va))
-                paired_b.append(float(vb))
+                grouped.setdefault(unit[cid], []).append((float(va), float(vb)))
             elif a_ok != b_ok:
                 asymmetric_missing += 1
-        if not paired_a:
+        if not grouped:
             continue
+        paired_a = [sum(a for a, _ in g) / len(g) for g in grouped.values()]
+        paired_b = [sum(b for _, b in g) / len(g) for g in grouped.values()]
 
         n_p = len(paired_a)
         mean_diff, ci_lo, ci_hi = paired_bootstrap_ci(paired_a, paired_b, seed=seed)
@@ -304,7 +313,7 @@ def compare_two_pipelines(
                 pipeline_a=pipeline_a,
                 pipeline_b=pipeline_b,
                 n_paired=n_p,
-                n_shared_cases=len(shared_ids),
+                n_shared_cases=n_shared,
                 asymmetric_missing_count=asymmetric_missing,
                 n_errors_a=n_err_a,
                 n_errors_b=n_err_b,
@@ -323,6 +332,11 @@ def compare_two_pipelines(
             )
         )
 
+    return apply_holm(raw_results) if adjust else raw_results
+
+
+def apply_holm(raw_results: list[PairwiseMetricComparison]) -> list[PairwiseMetricComparison]:
+    """Correct one family of tests in place: every metric of every pipeline pair in the report."""
     # K2: A metric whose pairs never differ has p = 1 whatever happens, so it is not a test and
     # must not enlarge the Holm family (it depends only on |differences|, so this is not p-hacking).
     family = [r for r in raw_results if r.min_attainable_p < 1.0]

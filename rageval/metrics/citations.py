@@ -368,10 +368,10 @@ def audit_citations(
         cit_f1 = 0.0
     else:
         validity_rate = round(valid_citations / total_citations, 4) if total_citations > 0 else None
+        # ALCE section 3.3: a statement without a citation counts as 0, so it stays in the denominator
+        recall_denominator = cited_claims_evaluated + (uncited_factual if is_answerable else 0)
         entailment_rate = (
-            round(cited_claims_entailed / cited_claims_evaluated, 4)
-            if cited_claims_evaluated > 0
-            else None
+            round(cited_claims_entailed / recall_denominator, 4) if recall_denominator > 0 else None
         )
         cit_precision = (
             round(relevant_individual_citations / evaluated_citations, 4)

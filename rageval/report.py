@@ -12,6 +12,7 @@ import html
 import json
 from pathlib import Path
 
+from rageval.metrics.registry import get_metric_spec
 from rageval.runner import BenchmarkResult
 
 LEADERBOARD_METRICS = [
@@ -39,6 +40,10 @@ LEADERBOARD_METRICS = [
     ("false_positive_elimination_rate", "FP Elim"),
     ("style_compliance_score", "Style"),
 ]
+
+RANKING_METRICS = [m for m in LEADERBOARD_METRICS if get_metric_spec(m[0]).status != "experimental"]
+DIAGNOSTIC_METRICS = [m for m in LEADERBOARD_METRICS if m not in RANKING_METRICS]
+DIAGNOSTIC_NOTE = "Not validated against human labels. Do not rank pipelines by these numbers."
 
 MOCK_WATERMARK = "MOCK — NOT A MEASUREMENT"
 
@@ -138,7 +143,7 @@ def render_markdown_report(result: BenchmarkResult) -> str:
 
     table_tag = f" ({MOCK_WATERMARK})" if result.contains_mock else ""
     lines.extend([f"## 6-Layer Pipeline Leaderboard{table_tag}", ""])
-    headers = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [label for _, label in LEADERBOARD_METRICS]
+    headers = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [label for _, label in RANKING_METRICS]
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
 
@@ -150,7 +155,7 @@ def render_markdown_report(result: BenchmarkResult) -> str:
             _fmt(summary.latency.get("p50_ms")),
             _fmt(summary.latency.get("p95_ms")),
         ]
-        for key, _ in LEADERBOARD_METRICS:
+        for key, _ in RANKING_METRICS:
             row.append(
                 _fmt_cell(
                     summary.mean_metrics.get(key),
@@ -159,6 +164,16 @@ def render_markdown_report(result: BenchmarkResult) -> str:
                 )
             )
         lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+
+    # One row per metric: 20 diagnostic columns would be unreadable
+    lines.extend([f"## Experimental diagnostics{table_tag}", "", f"> {DIAGNOSTIC_NOTE}", ""])
+    summaries = result.pipeline_summaries
+    lines.append("| Metric | " + " | ".join(f"`{n}`" for n in summaries) + " |")
+    lines.append("| --- |" + " --- |" * len(summaries))
+    for key, label in DIAGNOSTIC_METRICS:
+        vals = [_fmt_cell(s.mean_metrics.get(key), s.metric_counts.get(key, 0), s.num_cases) for s in summaries.values()]
+        lines.append(f"| {label} | " + " | ".join(vals) + " |")
     lines.append("")
 
     if result.pairwise_comparisons:
@@ -256,7 +271,7 @@ def render_html_report(result: BenchmarkResult) -> str:
             f"<td>{html.escape(_fmt(summary.latency.get('p50_ms')))}</td>",
             f"<td>{html.escape(_fmt(summary.latency.get('p95_ms')))}</td>",
         ]
-        for key, _ in LEADERBOARD_METRICS:
+        for key, _ in RANKING_METRICS:
             cell_txt = _fmt_cell(
                 summary.mean_metrics.get(key),
                 summary.metric_counts.get(key, 0),
@@ -265,8 +280,19 @@ def render_html_report(result: BenchmarkResult) -> str:
             cells.append(f"<td>{html.escape(cell_txt)}</td>")
         rows_html.append("<tr>" + "".join(cells) + "</tr>")
 
-    header_cells = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [lbl for _, lbl in LEADERBOARD_METRICS]
+    header_cells = ["Pipeline", "Err%", "Cov%", "p50 ms", "p95 ms"] + [lbl for _, lbl in RANKING_METRICS]
     thead = "".join(f"<th>{html.escape(h)}</th>" for h in header_cells)
+
+    diag_head = "".join(f"<th>{html.escape(n)}</th>" for n in ["Metric", *result.pipeline_summaries])
+    diag_rows = "".join(
+        f"<tr><td>{html.escape(label)}</td>"
+        + "".join(
+            f"<td>{html.escape(_fmt_cell(s.mean_metrics.get(key), s.metric_counts.get(key, 0), s.num_cases))}</td>"
+            for s in result.pipeline_summaries.values()
+        )
+        + "</tr>"
+        for key, label in DIAGNOSTIC_METRICS
+    )
 
     comp_rows: list[str] = []
     for comp in result.pairwise_comparisons:
@@ -340,6 +366,12 @@ def render_html_report(result: BenchmarkResult) -> str:
   <table>
     <thead><tr>{thead}</tr></thead>
     <tbody>{"".join(rows_html)}</tbody>
+  </table>
+  <h2>Experimental diagnostics</h2>
+  <p class="warn">{DIAGNOSTIC_NOTE}</p>
+  <table>
+    <thead><tr>{diag_head}</tr></thead>
+    <tbody>{diag_rows}</tbody>
   </table>
   {comp_section}
 </body>

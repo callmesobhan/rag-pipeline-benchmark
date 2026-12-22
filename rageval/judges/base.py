@@ -62,6 +62,17 @@ def check_self_preference(generator_model: str | None, judge_models: list[str]) 
     return warnings
 
 
+def parse_unit_score(value: Any) -> float | None:
+    """Return a judge score in [0, 1], or `None` when it breaks the contract. Never clamps."""
+    if isinstance(value, bool):
+        return None
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return None
+    return score if 0.0 <= score <= 1.0 else None  # also rejects NaN
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse a JSON object from judge output, stripping optional markdown fences."""
     if not raw_text or not raw_text.strip():

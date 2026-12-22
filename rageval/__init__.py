@@ -11,7 +11,7 @@ from rageval.schemas import (
     RetrievedChunk,
 )
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "ADAPTER_PROTOCOL_VERSION",
