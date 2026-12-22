@@ -67,7 +67,7 @@ def evouna_items(rows: list[dict[str, Any]]) -> list[Item]:
             if r["improper"] or not isinstance(r[key], bool):
                 continue
             system = key.removeprefix("judge_")
-            items.append({"premise": r["golden_answer"], "claim": r[f"answer_{system}"], "label": int(not r[key]), "cluster": r["question"], "split": _half(r["question"]), "system": system})
+            items.append({"premise": r["golden_answer"], "claim": r[f"answer_{system}"] or "", "label": int(not r[key]), "cluster": r["question"], "split": _half(r["question"]), "system": system})
     return items
 
 

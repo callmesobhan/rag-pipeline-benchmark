@@ -602,3 +602,8 @@ def test_f2_optional_generator_is_required_once_started(monkeypatch, tmp_path):
     (tmp_path / "other" / "speed").mkdir(parents=True)
     (tmp_path / "other" / "speed" / "qwen3-32b-awq.json").write_text("{}", encoding="utf-8")
     assert gate.generators()[-1] == "qwen3-32b-awq"
+
+
+def test_f3_evouna_null_answer_coerced_to_empty():
+    items = validate.evouna_items([{"question": "q", "golden_answer": "paris/lyon", "improper": False, "judge_fid": False, "answer_fid": None}])
+    assert items[0]["claim"] == "" and validate.f1_risk(items[0]["premise"], items[0]["claim"]) == 1.0

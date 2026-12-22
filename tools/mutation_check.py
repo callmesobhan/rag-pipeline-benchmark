@@ -56,6 +56,7 @@ BUGS = [
     ("bench/validate.py", "balanced_accuracy(y[dev], score[dev] > t)", "balanced_accuracy(y, score > t) if (y[~dev] == y[dev]).all() else balanced_accuracy(y[~dev], score[~dev] > t)"),
     ("bench/validate.py", "int(c[\"support\"] != \"Complete\")", "int(c[\"support\"] == \"Incomplete\")"),
     ("bench/validate.py", "int(not r[key])", "int(r[key])"),
+    ("bench/validate.py", 'r[f"answer_{system}"] or ""', 'r[f"answer_{system}"]'),
 ]
 
 
