@@ -1,7 +1,7 @@
 """Core repo-agnostic RAG pipeline adapter interfaces.
 
 Repo-specific adapters (e.g., `PureRAGAdapter`, `EvidenceTraceAdapter`) live under the
-optional `rageval.adapters.contrib` namespace so `rag-eval-auditor` stays 100% standalone.
+optional `rageval.adapters.contrib` namespace so `rag-pipeline-benchmark` stays 100% standalone.
 """
 
 from rageval.adapters.base import (

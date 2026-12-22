@@ -1,4 +1,4 @@
-"""rag-eval-auditor: Standalone 6-layer RAG benchmarking and A/B auditing toolkit."""
+"""rag-pipeline-benchmark: Standalone 6-layer RAG benchmarking and A/B auditing toolkit."""
 
 from rageval.schemas import (
     ADAPTER_PROTOCOL_VERSION,

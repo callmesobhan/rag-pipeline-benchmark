@@ -3,13 +3,13 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rag-eval-auditor"
+name = "rag-pipeline-benchmark"
 version = "0.1.0"
 description = "Standalone, adapter-decoupled 6-layer RAG evaluation, A/B auditing, and benchmarking framework."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "rag-eval-auditor contributors" }]
+authors = [{ name = "rag-pipeline-benchmark contributors" }]
 dependencies = [
     "pyyaml>=6.0",
     "pypdf>=4.0.0",
