@@ -1,0 +1,33 @@
+{
+ "hardware": "NVIDIA L4 24 GB",
+ "server": "vllm 0.35.0",
+ "gpu": [
+  "NVIDIA L4"
+ ],
+ "rows": [
+  {
+   "parallel_requests": 1,
+   "answers": 48,
+   "answers_per_minute": 7.8,
+   "p50_ms": 7069.55,
+   "p95_ms": 12355.29,
+   "gpu_memory_mb": 21176
+  },
+  {
+   "parallel_requests": 4,
+   "answers": 48,
+   "answers_per_minute": 20.8,
+   "p50_ms": 10818.77,
+   "p95_ms": 17018.56,
+   "gpu_memory_mb": 21176
+  },
+  {
+   "parallel_requests": 16,
+   "answers": 48,
+   "answers_per_minute": 30.5,
+   "p50_ms": 28755.3,
+   "p95_ms": 39564.34,
+   "gpu_memory_mb": 21176
+  }
+ ]
+}
