@@ -3,6 +3,7 @@ message: "If you use this software, please cite it as below."
 type: software
 title: "rag-pipeline-benchmark"
 version: "1.0.0"
+doi: "10.5281/zenodo.25767216"
 license: MIT
 authors:
   - family-names: "Shahbazi"
