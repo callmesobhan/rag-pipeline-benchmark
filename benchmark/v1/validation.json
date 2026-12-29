@@ -1,0 +1,136 @@
+{
+ "pins": {
+  "ragtruth": [
+   "ParticleMedia/RAGTruth",
+   "c103204b9ce28d6bbad859304bf30de72b8ed8fe",
+   "MIT"
+  ],
+  "expertqa": [
+   "chaitanyamalaviya/ExpertQA",
+   "1aa7ba81bd4c083c12ef1aa2fee338f6cb60fa87",
+   "MIT"
+  ],
+  "evouna": [
+   "wangcunxiang/QA-Eval",
+   "90007d39d4ef0720984f80d56a586c66d6241e70",
+   "Apache-2.0"
+  ]
+ },
+ "models": {
+  "nli_deberta_v3_base": [
+   "cross-encoder/nli-deberta-v3-base",
+   "6c749ce3425cd33b46d187e45b92bbf96ee12ec7"
+  ]
+ },
+ "gate": 0.7,
+ "results": [
+  {
+   "task": "faithfulness_ragtruth",
+   "method": "lexical_overlap",
+   "n_dev": 1000,
+   "n_test": 2675,
+   "n_test_clusters": 450,
+   "prevalence_test": 0.3525,
+   "threshold": 0.4083333333333333,
+   "balanced_accuracy": 0.7011,
+   "ci95": [
+    0.6844,
+    0.7182
+   ],
+   "precision": 0.5456,
+   "recall": 0.7359,
+   "auroc": 0.7457,
+   "passes_gate": false
+  },
+  {
+   "task": "faithfulness_ragtruth",
+   "method": "nli_deberta_v3_base",
+   "n_dev": 1000,
+   "n_test": 2675,
+   "n_test_clusters": 450,
+   "prevalence_test": 0.3525,
+   "threshold": 0.9981265773425749,
+   "balanced_accuracy": 0.5602,
+   "ci95": [
+    0.5396,
+    0.5814
+   ],
+   "precision": 0.3894,
+   "recall": 0.8218,
+   "auroc": 0.5812,
+   "passes_gate": false
+  },
+  {
+   "task": "citation_support_expertqa",
+   "method": "lexical_overlap",
+   "n_dev": 3843,
+   "n_test": 3658,
+   "n_test_clusters": 724,
+   "prevalence_test": 0.284,
+   "threshold": 0.7333333333333334,
+   "balanced_accuracy": 0.5616,
+   "ci95": [
+    0.5396,
+    0.5818
+   ],
+   "precision": 0.3318,
+   "recall": 0.6131,
+   "auroc": 0.5623,
+   "passes_gate": false
+  },
+  {
+   "task": "citation_support_expertqa",
+   "method": "nli_deberta_v3_base",
+   "n_dev": 3843,
+   "n_test": 3658,
+   "n_test_clusters": 724,
+   "prevalence_test": 0.284,
+   "threshold": 0.9988126793698451,
+   "balanced_accuracy": 0.5518,
+   "ci95": [
+    0.5312,
+    0.5723
+   ],
+   "precision": 0.3296,
+   "recall": 0.5371,
+   "auroc": 0.5803,
+   "passes_gate": false
+  },
+  {
+   "task": "correctness_evouna_all",
+   "method": "token_f1",
+   "n_dev": 12535,
+   "n_test": 12254,
+   "n_test_clusters": 2450,
+   "prevalence_test": 0.2191,
+   "threshold": 0.9877519182785351,
+   "balanced_accuracy": 0.8433,
+   "ci95": [
+    0.8307,
+    0.8547
+   ],
+   "precision": 0.8008,
+   "recall": 0.7382,
+   "auroc": 0.8999,
+   "passes_gate": true
+  },
+  {
+   "task": "correctness_evouna_short",
+   "method": "token_f1",
+   "n_dev": 2507,
+   "n_test": 2451,
+   "n_test_clusters": 2450,
+   "prevalence_test": 0.2493,
+   "threshold": 0.4365079365079365,
+   "balanced_accuracy": 0.9429,
+   "ci95": [
+    0.9335,
+    0.9522
+   ],
+   "precision": 0.7976,
+   "recall": 0.9673,
+   "auroc": 0.9751,
+   "passes_gate": true
+  }
+ ]
+}

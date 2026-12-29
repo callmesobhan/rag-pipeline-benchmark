@@ -1,0 +1,25 @@
+{
+ "system": "closed_book__mistral-7b",
+ "retriever": "closed_book",
+ "generator": "mistralai/Mistral-7B-Instruct-v0.3",
+ "generator_revision": "c170c708c41dac9275d15a8fff4eca08d52bab71",
+ "prompt_sha256": "4b3859db26498ad4b5632d25ef9142f891fefea92ce862c92e575923d49bd1e9",
+ "top_k": 5,
+ "retrieval_models": {
+  "dense": [
+   "BAAI/bge-small-en-v1.5",
+   "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+  ],
+  "rerank": [
+   "cross-encoder/ms-marco-MiniLM-L6-v2",
+   "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+  ]
+ },
+ "served_name": "mistralai/Mistral-7B-Instruct-v0.3",
+ "server": "vllm 0.35.0",
+ "hardware": "NVIDIA L4 24 GB",
+ "gpu": [
+  "NVIDIA L4"
+ ],
+ "workers": 16
+}

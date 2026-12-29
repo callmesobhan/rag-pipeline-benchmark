@@ -45,7 +45,12 @@ from rageval.metrics.ragchecker import audit_claim_diagnostics
 from rageval.metrics.registry import METRIC_REGISTRY, metric_applies
 from rageval.metrics.rgb import evaluate_rgb_robustness
 from rageval.schemas import EvalCase, EvalRecord, IngestReport, RAGResponse
-from rageval.stats import PairwiseMetricComparison, compare_two_pipelines, summarize_latency
+from rageval.stats import (
+    PairwiseMetricComparison,
+    apply_holm,
+    compare_two_pipelines,
+    summarize_latency,
+)
 
 _SECRET_KEY_FRAGMENTS = ("key", "token", "secret", "password", "auth")
 
@@ -1142,6 +1147,7 @@ class BenchmarkRunner:
 
         pairwise: list[PairwiseMetricComparison] = []
         names = [a.name for a in adapters]
+        clusters = {c.case_id: str(c.metadata["cluster_id"]) for c in cases if c.metadata.get("cluster_id") is not None}
         for name_a, name_b in itertools.combinations(names, 2):
             pairwise.extend(
                 compare_two_pipelines(
@@ -1150,8 +1156,11 @@ class BenchmarkRunner:
                     name_b,
                     records_by_pipeline[name_b],
                     seed=self.seed,
+                    clusters=clusters,
+                    adjust=False,
                 )
             )
+        apply_holm(pairwise)
 
         result = BenchmarkResult(
             run_id=rid,

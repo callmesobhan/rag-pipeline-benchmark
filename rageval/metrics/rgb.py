@@ -17,15 +17,30 @@ from rageval.metrics.ir import contains_term, has_gold_relevance, is_relevant_ch
 from rageval.metrics.numeric import _REFUTATION_RE, extract_quantities
 from rageval.schemas import EvalCase, RetrievedChunk
 
+_SRC = r"(?:(?:provided|given|retrieved|available|indexed|supplied)\s+)?(?:context|documents?|sources?|passages?|corpus|excerpts?|texts?|materials?)"
+_NOT = r"(?:(?:do|does|did)\s+not|don't|doesn't|didn't|cannot|can't)"
+
+# A refusal is about the question or the supplied sources. "No evidence of injury was seen" is a finding.
 ABSTENTION_PATTERNS = [
-    re.compile(r"\b(?:cannot|can't|unable to)\s+(?:answer|determine|verify|find|extract|provide)\b", re.IGNORECASE),
-    re.compile(r"\b(?:no|insufficient|not enough)\s+(?:relevant\s+)?(?:evidence|information|data|context|sources?)\b", re.IGNORECASE),
-    re.compile(r"\b(?:does|do)\s+not\s+(?:mention|contain|provide|specify|state|include)\b", re.IGNORECASE),
-    re.compile(r"\b(?:abstained|not (?:found|present|available) in the (?:provided|indexed) (?:corpus|documents|context|sources?))\b", re.IGNORECASE),
-    re.compile(r"\bi do not know\b", re.IGNORECASE),
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\b(?:i|we)\s+(?:cannot|can't|could\s+not|couldn't|am\s+unable\s+to|are\s+unable\s+to)\s+(?:answer|determine|verify|find|extract|provide|locate|confirm)\b",
+        r"^\W*(?:cannot|can't|unable\s+to)\s+(?:answer|determine|verify|find|extract|provide)\b",
+        r"\b(?:cannot|can't|could\s+not)\s+be\s+(?:answered|determined|verified)\b",
+        r"\b(?:i|we)\s+(?:do\s+not|don't)\s+know\b",
+        r"^\W*(?:abstained\b|(?:i|we)\s+(?:must\s+)?abstain)",
+        r"\b(?:no|not\s+enough|insufficient)\s+(?:relevant\s+)?(?:evidence|information|data|context|sources?)\s+(?:(?:is|are|was|were)\s+)?(?:(?:available|provided|found|given)\W*$|to\s+(?:answer|determine)\b|(?:(?:available|provided|found|given)\s+)?in\s+the\s+"
+        + _SRC + r"\b)",
+        r"^\W*(?:no\s+relevant|insufficient|not\s+enough)\s+(?:evidence|information|context|sources?)\W*$",
+        r"\b" + _SRC + r"\s+" + _NOT + r"\s+(?:mention|contain|provide|specify|state|include|report|address|discuss|say|answer)\b",
+        r"\b" + _SRC + r"\s+(?:is|are)\s+silent\b",
+        r"\bnone\s+of\s+the\s+" + _SRC + r"\s+(?:address|mention|answer|contain|discuss|report|provide)",
+        r"\bnot\s+(?:found|present|available|mentioned)\s+in\s+the\s+" + _SRC + r"\b",
+        r"\boutside\s+the\s+scope\s+of\s+the\s+" + _SRC + r"\b",
+    )
 ]
 
-_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.!?]+(?:\s+|$)|\s*;\s*|\s*,\s+(?:but|however|yet|although)\s+|\n+", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"(?<!\d)[.!?]+(?:\s+|$)|\s*;\s*|\s*,\s+(?:but|however|yet|although|so|therefore|thus)\s+|\n+", re.IGNORECASE)
 
 
 @dataclass

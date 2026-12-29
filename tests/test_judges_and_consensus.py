@@ -87,7 +87,7 @@ def test_openai_compat_judge_client_payloads_for_ollama_and_vllm():
     resp = vllm_client.judge_json("test", json_schema=schema)
     assert resp.ok is True
     assert captured[0][0].endswith("/chat/completions")
-    assert captured[0][1]["guided_json"] == schema
+    assert captured[0][1]["response_format"]["json_schema"]["schema"] == schema
 
     ollama_client = OpenAICompatJudgeClient(
         model="qwen3.8:27b",

@@ -1,0 +1,33 @@
+{
+ "hardware": "NVIDIA A100-SXM4-40GB 40 GB",
+ "server": "vllm 0.35.0",
+ "gpu": [
+  "NVIDIA A100-SXM4-40GB"
+ ],
+ "rows": [
+  {
+   "parallel_requests": 1,
+   "answers": 48,
+   "answers_per_minute": 21.4,
+   "p50_ms": 2270.25,
+   "p95_ms": 5046.65,
+   "gpu_memory_mb": 36968
+  },
+  {
+   "parallel_requests": 4,
+   "answers": 48,
+   "answers_per_minute": 39.0,
+   "p50_ms": 5930.64,
+   "p95_ms": 9918.71,
+   "gpu_memory_mb": 36968
+  },
+  {
+   "parallel_requests": 16,
+   "answers": 48,
+   "answers_per_minute": 46.7,
+   "p50_ms": 20260.89,
+   "p95_ms": 33533.63,
+   "gpu_memory_mb": 36968
+  }
+ ]
+}

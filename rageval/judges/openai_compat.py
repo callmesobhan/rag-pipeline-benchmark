@@ -15,7 +15,7 @@ class OpenAICompatJudgeClient:
     """Connects to Ollama or vLLM OpenAI-compatible endpoints for 27B–35B+ open-weight judges.
 
     - Supports `backend="ollama"` (`format: "json"` via `/api/chat` or `/v1/chat/completions`)
-      and `backend="vllm"` (`extra_body={"guided_json": schema}` / `response_format`).
+      and `backend="vllm"` (`response_format: json_schema`).
     - Reads credentials strictly from environment variables (`api_key_env`), never hardcoded.
     - Tracks `judge_parse_success_rate` across retries so malformed outputs never silently corrupt scores.
     """
@@ -83,8 +83,10 @@ class OpenAICompatJudgeClient:
             "temperature": self.temperature,
         }
         if self.backend == "vllm" and json_schema:
-            payload["guided_json"] = json_schema
-            payload["response_format"] = {"type": "json_object"}
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "judge", "schema": json_schema},
+            }
         else:
             payload["response_format"] = {"type": "json_object"}
         return url, payload

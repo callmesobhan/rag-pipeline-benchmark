@@ -58,6 +58,7 @@ def load_dataset(
         )
 
     cases: list[EvalCase] = []
+    seen_ids: set[str] = set()
     with open(p, encoding="utf-8") as f:
         for line_no, raw in enumerate(f, start=1):
             line = raw.strip()
@@ -67,7 +68,11 @@ def load_dataset(
                 obj = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON on line {line_no} of {p}: {exc}") from exc
-            cases.append(EvalCase.from_dict(obj))
+            case = EvalCase.from_dict(obj)
+            if case.case_id in seen_ids:
+                raise ValueError(f"Duplicate case_id {case.case_id!r} on line {line_no} of {p}")
+            seen_ids.add(case.case_id)
+            cases.append(case)
     return cases, digest
 
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from rageval.judges.base import JudgeClient
+from rageval.judges.base import JudgeClient, parse_unit_score
 from rageval.judges.consensus import DualJudgeConsensus
 from rageval.schemas import EvalCase, RAGResponse
 
@@ -63,10 +63,8 @@ def _score_with_judge(
     resp = judge.judge_json(prompt, json_schema=SCORE_SCHEMA, system_prompt=SYSTEM_PROMPT)
     if not resp.ok or not resp.data or "score" not in resp.data:
         return None
-    try:
-        return round(max(0.0, min(1.0, float(resp.data["score"]))), 4)
-    except (TypeError, ValueError):
-        return None
+    score = parse_unit_score(resp.data["score"])
+    return None if score is None else round(score, 4)
 
 
 def compute_ragas_metrics(

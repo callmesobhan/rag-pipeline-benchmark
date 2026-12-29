@@ -30,6 +30,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Run ruff lint check
-        run: ruff check rageval tests
+        run: ruff check rageval tests tools
       - name: Run offline unit test suite & secret hygiene check
         run: pytest -v
+      - name: Check that the acceptance tests catch planted bugs
+        if: runner.os == 'Linux'
+        run: python tools/mutation_check.py

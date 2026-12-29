@@ -9,10 +9,10 @@
 | Capability | RAGAS (EACL 2024) | ARES (NAACL 2024) | RAGChecker (NeurIPS 2024) | RGB (AAAI 2024) | ALCE (EMNLP 2023) | TruLens / DeepEval | **`rag-pipeline-benchmark`** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Core RAG Triad (Faithfulness, Relevancy, Context P/R) | Yes | Yes | Partial | No | No | Yes | **Yes (Layer A)** |
-| Deterministic IR Baselines (`Recall@k`, `MRR`, `nDCG`) | No | No | No | No | No | Partial | **Yes (Layer A)** |
+| Deterministic IR Baselines (`Recall@k`, `MRR`, `nDCG`) | Partial (ID-based and non-LLM context precision and recall) | No | No | No | No | Partial | **Yes (Layer A)** |
 | Prediction-Powered Inference (PPI) Debiased 95% CI | No | **Yes** | No | No | No | No | **Yes (`stats.ppi_calibrated_ci`)** |
 | Paired Bootstrap CI + Permutation + Wilcoxon Tests | No | No | No | No | No | No | **Yes (`stats.py`)** |
-| Fine-Grained Claim Diagnostics (Retriever vs Generator, Self-Knowledge, Hallucination, Noise Sensitivity) | No | No | **Yes** | No | No | No | **Yes (`metrics/ragchecker.py`)** |
+| Fine-Grained Claim Diagnostics (Retriever vs Generator, Self-Knowledge, Hallucination, Noise Sensitivity) | Partial (noise sensitivity) | No | **Yes** | No | No | No | **Yes (`metrics/ragchecker.py`)** |
 | Negative Rejection / Abstention & Counterfactual Robustness | No | No | No | **Yes** | No | No | **Yes (`metrics/rgb.py`)** |
 | ALCE Citation Precision, Recall, F1 + Citation Laundering Detection | No | No | No | No | **Yes** | No | **Yes (`metrics/citations.py`)** |
 | Deterministic Numeric & SI/Clinical Unit Normalization Verifier | No | No | No | No | No | No | **Yes (`metrics/numeric.py`)** |
@@ -46,7 +46,7 @@ yielding an asymptotically valid $(1-\alpha)$ confidence interval $\hat{\theta}_
 > **Library-only note:** Both PPI++ (`ppi_calibrated_ci`, `ppi_paired_difference_ci`) and the swap-order position-bias audit (`PositionBiasAuditor`) are Python library functions that the `rageval` CLI does not run automatically.
 
 ### C. ALCE Citation Precision, Recall, and Laundering (Layer D)
-- **Citation Recall (`targeted_entailment_rate`)**: fraction of cited sentences $s_i$ entailed specifically by their cited chunk(s) $K_i$.
+- **Citation Recall (`targeted_entailment_rate`)**: fraction of factual sentences $s_i$ entailed by their cited chunk(s) $K_i$. An uncited factual sentence counts as 0, as in ALCE. Sentences the backend cannot decide are left out and counted in `entailment_unverified_count`.
 - **Citation Precision (`citation_precision`)**: fraction of individual citation tokens $[k]$ across the answer that individually entail their attached sentence (penalizing `[1][2][3][4]` citation spamming).
 - **Citation Laundering**: count of sentences citing valid chunk(s) $K_i$ that do *not* entail $s_i$, while some uncited chunk $c \notin K_i$ in the retrieved pool *does* entail $s_i$.
 

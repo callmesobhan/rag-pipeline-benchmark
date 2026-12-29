@@ -6,7 +6,7 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from rageval.judges.base import JudgeClient, JudgeResponse
+from rageval.judges.base import JudgeClient, JudgeResponse, parse_unit_score
 
 
 def _rank_values(values: list[float]) -> list[float]:
@@ -137,11 +137,7 @@ class DualJudgeConsensus:
 def _extract_float(resp: JudgeResponse, key: str) -> float | None:
     if not resp.ok or not resp.data or key not in resp.data:
         return None
-    try:
-        val = float(resp.data[key])
-        return max(0.0, min(1.0, val))
-    except (TypeError, ValueError):
-        return None
+    return parse_unit_score(resp.data[key])
 
 
 @dataclass

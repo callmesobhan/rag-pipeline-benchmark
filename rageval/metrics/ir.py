@@ -42,10 +42,15 @@ def _chunk_matching_targets(chunk: RetrievedChunk, case: EvalCase) -> list[tuple
         if chunk.page is not None:
             candidates.append(f"{src_name}:{chunk.page}")
         candidates.append(src_name)
-        for key in candidates:
-            if key in case.qrels and case.qrels[key] > 0:
+        # An exact key wins. File names then compare case-insensitively, like `gold_pages`; chunk IDs do not
+        raw_name = Path(chunk.source).name
+        exact = [chunk.chunk_id, raw_name] if chunk.page is None else [chunk.chunk_id, f"{raw_name}:{chunk.page}", raw_name]
+        by_lower = {k.lower(): k for k in sorted(case.qrels)}
+        for key in [*(k for k in exact if k in case.qrels), *(by_lower[c] for c in candidates[1:] if c in by_lower and not {k.lower() for k in exact[1:] if k in case.qrels} & {c})]:
+            if case.qrels[key] > 0:
                 matches.append((f"qrel:{key}", float(case.qrels[key])))
                 return matches
+        return matches
         return matches
 
     if case.gold_chunk_ids:
@@ -124,25 +129,26 @@ def compute_ir_metrics(
 
     # Track first-hit targets across ranks so every target contributes gain at most once
     seen_targets: set[str] = set()
-    rank_gains: list[float] = []
     cumulative_hits: list[int] = []
+    first_hit_rank: int | None = None
+    dcg = 0.0
+    position = 0
 
-    for chunk in ordered:
+    for rank, chunk in enumerate(ordered, start=1):
         new_matches = [
             (tid, grade)
             for tid, grade in _chunk_matching_targets(chunk, case)
             if tid not in seen_targets
         ]
         if new_matches:
-            # Take the highest newly satisfied target grade for this rank slot
-            # (or if one chunk satisfies multiple targets, record all as hit for recall,
-            # while capping single-slot gain to the best grade for standard nDCG)
-            best_grade = max(g for _, g in new_matches)
-            for tid, _ in new_matches:
+            # Each target takes the next free position at or after its rank: one chunk holding every
+            # target reaches the ideal DCG, and no two targets share a position, so nDCG <= 1.
+            first_hit_rank = first_hit_rank or rank
+            for tid, grade in sorted(dict(new_matches).items(), key=lambda m: -m[1]):
                 seen_targets.add(tid)
-            rank_gains.append(best_grade)
-        else:
-            rank_gains.append(0.0)
+                position = max(rank, position + 1)
+                if position <= 5:
+                    dcg += ((2.0**grade) - 1.0) / math.log2(position + 1)
         cumulative_hits.append(len(seen_targets))
 
     def recall_at(k: int) -> float:
@@ -151,18 +157,7 @@ def compute_ir_metrics(
         idx = min(k, len(cumulative_hits)) - 1
         return round(min(1.0, cumulative_hits[idx] / total_targets), 4)
 
-    top5_gains = rank_gains[:5]
-    mrr_at_5 = 0.0
-    for idx, gain in enumerate(top5_gains, start=1):
-        if gain > 0:
-            mrr_at_5 = round(1.0 / idx, 4)
-            break
-
-    dcg = sum(
-        ((2.0**gain) - 1.0) / math.log2(idx + 1)
-        for idx, gain in enumerate(top5_gains, start=1)
-        if gain > 0
-    )
+    mrr_at_5 = round(1.0 / first_hit_rank, 4) if first_hit_rank and first_hit_rank <= 5 else 0.0
     idcg = sum(
         ((2.0**gain) - 1.0) / math.log2(idx + 1)
         for idx, gain in enumerate(ideal_grades[:5], start=1)

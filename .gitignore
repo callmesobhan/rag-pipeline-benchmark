@@ -12,3 +12,6 @@ runs/
 *.log
 .env
 .env.*
+
+# Third-party text: rebuilt with `python -m rageval.bench build`, never committed
+/benchmark/data/
