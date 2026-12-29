@@ -1,0 +1,25 @@
+{
+ "system": "hybrid__qwen3-32b-awq",
+ "retriever": "hybrid",
+ "generator": "Qwen/Qwen3-32B-AWQ",
+ "generator_revision": "0499c3ac83fdef8810b907a23894ba91e95eddd8",
+ "prompt_sha256": "4b3859db26498ad4b5632d25ef9142f891fefea92ce862c92e575923d49bd1e9",
+ "top_k": 5,
+ "retrieval_models": {
+  "dense": [
+   "BAAI/bge-small-en-v1.5",
+   "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+  ],
+  "rerank": [
+   "cross-encoder/ms-marco-MiniLM-L6-v2",
+   "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+  ]
+ },
+ "served_name": "Qwen/Qwen3-32B-AWQ",
+ "server": "vllm 0.35.0",
+ "hardware": "NVIDIA A100-SXM4-40GB 40 GB",
+ "gpu": [
+  "NVIDIA A100-SXM4-40GB"
+ ],
+ "workers": 16
+}

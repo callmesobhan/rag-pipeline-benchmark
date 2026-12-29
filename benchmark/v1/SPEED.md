@@ -10,6 +10,16 @@ Hardware: NVIDIA L4 24 GB. Server: vllm 0.35.0.
 | 4 | 48 | 22.2 | 9638.44 | 17709.77 | 20968 |
 | 16 | 48 | 33.7 | 25687.13 | 36630.25 | 20968 |
 
+## qwen3-32b-awq
+
+Hardware: NVIDIA A100-SXM4-40GB 40 GB. Server: vllm 0.35.0.
+
+| parallel_requests | answers | answers_per_minute | p50_ms | p95_ms | gpu_memory_mb |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 48 | 21.4 | 2270.25 | 5046.65 | 36968 |
+| 4 | 48 | 39.0 | 5930.64 | 9918.71 | 36968 |
+| 16 | 48 | 46.7 | 20260.89 | 33533.63 | 36968 |
+
 ## qwen3-8b
 
 Hardware: NVIDIA L4 24 GB. Server: vllm 0.35.0.
