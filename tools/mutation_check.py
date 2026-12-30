@@ -57,6 +57,11 @@ BUGS = [
     ("bench/validate.py", "int(c[\"support\"] != \"Complete\")", "int(c[\"support\"] == \"Incomplete\")"),
     ("bench/validate.py", "int(not r[key])", "int(r[key])"),
     ("bench/validate.py", 'r[f"answer_{system}"] or ""', 'r[f"answer_{system}"]'),
+    ("runner.py", "            \"dataset_sha256\",\n            \"corpus_sha256\",", "            \"dataset_sha256\","),
+    ("metrics/ingestion.py", "}  {name}\\n", "}\\n"),
+    ("bench/speed.py", "hashlib.sha256(d.encode()).hexdigest()", "d"),
+    ("runner.py", "if current_is_mock or force_resume or not any(r.is_mock for r in left):", "if False:"),
+    ("runner.py", "{**prev, **new_inputs,", "{**prev,"),
 ]
 
 

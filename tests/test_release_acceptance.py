@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from rageval.adapters.generic import GenericCallableAdapter
+from rageval.adapters.mock import MockRAGAdapter
 from rageval.bench import baselines, build, score, speed, validate
 from rageval.bench.score import (
     Analysis,
@@ -28,7 +29,7 @@ from rageval.judges.base import JudgeResponse, JudgeTelemetry
 from rageval.judges.consensus import DualJudgeConsensus
 from rageval.judges.openai_compat import OpenAICompatJudgeClient
 from rageval.metrics.citations import audit_citations
-from rageval.metrics.entailment import LexicalOverlapProxyBackend
+from rageval.metrics.entailment import LexicalOverlapProxyBackend, NLIEntailmentBackend
 from rageval.metrics.ingestion import audit_corpus
 from rageval.metrics.ir import compute_ir_metrics
 from rageval.metrics.numeric import NumericQuantity, _wording_covers
@@ -547,7 +548,7 @@ def load_gate():
 
 def test_f1_publication_check_allows_only_the_doi_after_the_tag(monkeypatch, tmp_path):
     gate = load_gate()
-    state = {"diff": "README.md\nCITATION.cff\n", "base": "tag", "record": "github.com/o/r/tree/v1.0.0"}
+    state = {"diff": "README.md\nCITATION.cff\n", "base": "tag", "record": f"github.com/o/r/tree/v{gate.VERSION}"}
     replies = {"fetch": "", "rev-parse": "head", "rev-list": "tag"}
     monkeypatch.setattr(gate, "git", lambda *a: state["base"] if a[0] == "merge-base" else state["diff"] if a[0] == "diff" else replies[a[0]])
     api = {"run": [{"conclusion": "success"}], "release": {"isDraft": False, "isPrerelease": False}, "repo": {"visibility": "PUBLIC", "nameWithOwner": "o/r"}}
@@ -607,3 +608,151 @@ def test_f2_optional_generator_is_required_once_started(monkeypatch, tmp_path):
 def test_f3_evouna_null_answer_coerced_to_empty():
     items = validate.evouna_items([{"question": "q", "golden_answer": "paris/lyon", "improper": False, "judge_fid": False, "answer_fid": None}])
     assert items[0]["claim"] == "" and validate.f1_risk(items[0]["premise"], items[0]["claim"]) == 1.0
+
+
+ASKED: list[str] = []
+
+
+def ask_and_count(question, **_):
+    ASKED.append(question)
+    return RAGResponse("yes", [chunk(1)])
+
+
+def corpus_run(tmp_path, corpus, **kw):
+    ask = GenericCallableAdapter("p", query_fn=ask_and_count)
+    return BenchmarkRunner(output_root=tmp_path / "runs").run([ask], [EvalCase("q1", "x?", reference_answer="yes")], corpus_dir=corpus, run_id="r", ingest_corpus=False, **kw)
+
+
+def change(corpus: Path, how: str) -> None:
+    if how == "edit":
+        (corpus / "a.md").write_text("", encoding="utf-8")
+    elif how == "add":
+        (corpus / "b.txt").write_text("another page " * 20, encoding="utf-8")
+    elif how == "remove":
+        (corpus / "a.md").unlink()
+    elif how == "move":
+        (corpus / "sub").mkdir()
+        (corpus / "a.md").rename(corpus / "sub" / "a.md")
+
+
+@pytest.mark.parametrize("how", ["edit", "add", "remove", "move", "no folder"])
+def test_g1_resume_stops_when_the_corpus_changed(tmp_path, how):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    ASKED.clear()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    corpus_run(tmp_path, corpus)
+    (corpus / ".DS_Store").write_bytes(b"x")  # files that the audit does not read do not matter
+    assert not corpus_run(tmp_path, corpus, resume=True).manifest["mixed_provenance"] and len(ASKED) == 1
+    change(corpus, how)
+    now = None if how == "no folder" else corpus
+    with pytest.raises(ValueError, match="corpus_sha256"):
+        corpus_run(tmp_path, now, resume=True)
+    forced = corpus_run(tmp_path, now, resume=True, force_resume=True).manifest
+    assert forced["mixed_provenance"] and "corpus_sha256" in forced["mixed_keys"]
+
+
+def test_g1_runs_from_before_1_0_1_resume_as_unverified(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    ASKED.clear()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    corpus_run(tmp_path, corpus)
+    path = tmp_path / "runs" / "r" / "run_manifest.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    del old["corpus_sha256"]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    manifest = corpus_run(tmp_path, corpus, resume=True).manifest
+    assert "corpus_sha256" in manifest["provenance_unverified_keys"] and not manifest["mixed_provenance"] and len(ASKED) == 1
+
+
+@pytest.mark.parametrize("version", ["1.0.1", "older"])
+def test_g1_an_interrupted_run_is_checked_too(tmp_path, monkeypatch, version):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    ASKED.clear()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    ask, score_response = GenericCallableAdapter("p", query_fn=ask_and_count), BenchmarkRunner._score_response
+    cases = [EvalCase(f"q{i}", f"x{i}?", reference_answer="yes") for i in range(2)]
+
+    def run(**kw):
+        return BenchmarkRunner(output_root=tmp_path / "runs").run([ask], cases, corpus_dir=corpus, run_id="r", ingest_corpus=False, **kw)
+
+    def broken(self, **kw):
+        if kw["case"].case_id == "q1":
+            raise RuntimeError("a metric failed")
+        return score_response(self, **kw)
+
+    monkeypatch.setattr(BenchmarkRunner, "_score_response", broken)
+    with pytest.raises(RuntimeError, match="a metric failed"):
+        run()
+    monkeypatch.undo()
+    if version == "older":
+        (tmp_path / "runs/r/run_manifest.json").unlink()
+        manifest = run(resume=True).manifest
+        assert "corpus_sha256" in manifest["provenance_unverified_keys"] and ASKED == ["x0?", "x1?", "x1?"]
+        return
+    change(corpus, "edit")
+    with pytest.raises(ValueError, match="corpus_sha256"):
+        run(resume=True)
+    monkeypatch.setattr(BenchmarkRunner, "_score_response", broken)
+    with pytest.raises(RuntimeError, match="a metric failed"):
+        run(resume=True, force_resume=True)
+    on_disk = json.loads((tmp_path / "runs/r/run_manifest.json").read_text(encoding="utf-8"))
+    assert on_disk["mixed_provenance"] and on_disk["mixed_keys"] == ["corpus_sha256"] and len(on_disk["manifest_history"]) == 1
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")  # back to the first corpus
+    with pytest.raises(ValueError, match="corpus_sha256"):
+        run(resume=True)
+
+
+def test_g1_output_inside_the_corpus_is_refused(tmp_path):
+    for corpus in (tmp_path, tmp_path / "runs", tmp_path / "runs" / "r"):
+        with pytest.raises(ValueError, match="inside the corpus folder"):
+            corpus_run(tmp_path, corpus)
+        assert not (tmp_path / "runs").exists()
+
+
+def test_g1_a_refused_resume_writes_no_manifest(tmp_path):
+    def run(adapter, **kw):
+        return BenchmarkRunner(output_root=tmp_path, **kw).run([adapter], [EvalCase("q1", "x?", reference_answer="yes")], run_id="r")
+
+    mock = MockRAGAdapter("p")
+    run(mock, allow_mock=True)
+    path = tmp_path / "r" / "run_manifest.json"
+    path.unlink()  # as after an interruption before 1.0.1
+    with pytest.raises(ValueError, match="mock"):
+        run(GenericCallableAdapter("p", query_fn=ask_and_count))
+    assert not path.exists()
+    assert run(mock, allow_mock=True).contains_mock
+
+
+def test_g2_only_old_speed_rows_get_the_old_warning(tmp_path):
+    data = {"hardware": "h", "server": "s", "rows": [{"retriever": "bm25", "documents": 1}]}
+    for extra, warned in (({}, True), ({"sampling": "id_hash"}, False)):
+        (tmp_path / "retrieval.json").write_text(json.dumps({**data, **extra}), encoding="utf-8")
+        assert ("Exploratory" in speed.render(tmp_path)) is warned and "setup_s" in speed.render(tmp_path)
+
+
+def test_g2_speed_samples_hold_every_source(monkeypatch):
+    corpus = {f"{s}-{i:04}": "text" for s, n in (("finqa", 200), ("musique", 700), ("pubmedqa", 100)) for i in range(n)}
+    samples = []
+    monkeypatch.setattr(speed, "Index", lambda sub: samples.append(sub) or type("I", (), {"bm25": lambda self, q: []})())
+    speed.measure_retrieval([EvalCase("q", "x?")], corpus, ("bm25",))
+    assert [len(s) for s in samples] == [250, 500, 1000] and set(samples[0]) < set(samples[1])
+    for sample in samples:
+        assert abs(sum(d.startswith("pubmedqa") for d in sample) / len(sample) - 0.1) < 0.05
+
+
+def test_g3_default_nli_model_is_pinned():
+    pinned, other = NLIEntailmentBackend(), NLIEntailmentBackend("another/model")
+    assert re.fullmatch(r"[0-9a-f]{40}", pinned.config()["revision"]) and other.config()["revision"] is None
+
+
+def test_g4_published_claims():
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "docs").exists():
+        pytest.skip("the planted-bug copy has no docs")
+    text = (root / "docs/BENCHMARK_V1.md").read_text(encoding="utf-8")
+    assert "0.25 is the floor" not in text and "lower bounds" not in text and "What can be reproduced" in text
+    assert "Exploratory" in (root / "benchmark/v1/SPEED.md").read_text(encoding="utf-8")
+    assert "not corrected" in (root / "benchmark/v1/LEADERBOARD.md").read_text(encoding="utf-8")

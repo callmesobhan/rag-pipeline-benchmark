@@ -98,7 +98,7 @@ class Index:
                     self._postings[term].append((i, n))
             self._avg = sum(self._lengths) / len(self._lengths)
         scores: dict[int, float] = defaultdict(float)
-        for term in set(tokenize(query)):
+        for term in sorted(set(tokenize(query))):  # fixed order, so rounding cannot change near-ties
             posts = self._postings.get(term, [])
             idf = math.log(1 + (len(self.texts) - len(posts) + 0.5) / (len(posts) + 0.5))
             for i, n in posts:

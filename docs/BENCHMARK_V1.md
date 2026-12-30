@@ -13,15 +13,22 @@ A system gets 800 test questions and one shared corpus. It must find the evidenc
 
 ## Primary score
 
-The mean of the four stratum means. Refusing an answerable question scores 0. A crash or an invalid reply scores 0 in every stratum. A system that always refuses gets 0.25, so 0.25 is the floor and not 0.
+The mean of the four stratum means. Refusing an answerable question scores 0. A crash or an invalid reply scores 0 in every stratum. A system that always refuses gets 0.25. This is a baseline and not the lowest score: a system that guesses can score less, and closed-book Mistral-7B gets 0.195.
 
-Secondary scores: Recall@5, nDCG@5, and precision, recall and F1 of the cited passages against the annotated evidence. They need no AI judge.
+The primary score measures agreement with the reference answer and correct refusal. It does not check that a system used the evidence. Token F1 gives part of the points to a partly matching answer, even a wrong one: "not Paris" gets 0.67 against "Paris". Always answering "yes" gets 0.485 on the yesno stratum.
+
+Percentages: for a percentage question, a number without a percent sign counts as right if it matches as a percentage or as a fraction. For 50%, the answers `50%`, `50` and `0.5` are all right. Write the percent sign.
+
+Secondary scores: Recall@5, nDCG@5, and precision, recall and F1 of the cited passages against the annotated evidence. They need no AI judge. The citation scores compare passage IDs with the annotated evidence. They do not check that a passage supports the sentence. If a system finds passages and then fails to answer, its retrieval still counts in Recall@5 and nDCG@5.
 
 ## Statistics
 
 - 95% intervals: 10,000 bootstrap resamples of question clusters. Questions that share evidence, a sub-question or a withheld company are one cluster.
 - Tests: paired sign flips of clusters, 20,000 draws, on the primary score only.
 - One Holm correction over all system pairs on the leaderboard. Adding a system changes the family, so compare against the archived predictions.
+- The intervals are for one pair at a time and are not corrected. The Holm-corrected p-value decides "Different?".
+- Intervals and tests describe the saved answers on these questions. They do not cover new runs of the models or other kinds of questions.
+- With 20,000 draws the smallest possible p-value is 0.00005, so very small p-values cannot be ranked.
 - "Not shown" means that this test found no difference. It does not mean that two systems are equal.
 
 ## Submit a system
@@ -45,17 +52,26 @@ Qwen3-8B and Mistral-7B are always included. Qwen3-32B, compressed to 4 bits, sh
 
 ## Speed
 
-`SPEED.md` gives search time for 25%, 50% and 100% of the corpus, and answers per minute with 1, 4 and 16 parallel requests, with memory use. Speed never enters the score, and times from different hardware are not comparable.
+`SPEED.md` gives search time for 25%, 50% and 100% of the corpus, and answers per minute with 1, 4 and 16 parallel requests, with memory use. Speed never enters the score, and times from different hardware are not comparable. The search table of v1 is exploratory: its 25% and 50% samples are not a random part of the corpus, and its memory values add up over the rows. Generation times leave out the search, count finished requests without checking the reply, and give GPU memory after each level and not its peak.
+
+## What can be reproduced
+
+| Part | How far |
+| --- | --- |
+| Data | Rebuilt from pinned sources and checked against frozen hashes |
+| Leaderboard | Recomputed exactly from the archived answers |
+| Answers | Not guaranteed. `system.json` names the model, revision, server and hardware, but the loaded weights and all server settings were not recorded |
 
 ## Limits
 
 - The score trusts the submitter. The answers are public, so cheating cannot be ruled out by the scorer. Entries should publish the code that made them.
-- No person has checked that the unanswerable questions have no answer in the corpus. The builder removes every MuSiQue passage with an accepted answer, and every FinQA page of the company, but other wording could remain. `LEADERBOARD.md` counts the questions where a system still gave the withheld answer, and shows all scores without them.
+- No person has checked that the unanswerable questions have no answer in the corpus. The builder removes every MuSiQue passage with an accepted answer, and every FinQA page of the company, but other wording could remain. `LEADERBOARD.md` counts the questions where a system still gave the withheld answer, and shows all scores without them. This count depends on the submitted systems and is not an estimate of the label error.
 - A number is scored without its unit, because the source data do not store it.
 
 - The test answers are public. Models may have seen the source datasets in training. The closed-book baselines show how much can be answered without retrieval.
-- Evidence labels are incomplete: an unlabelled passage may also support an answer. Retrieval and citation scores are therefore lower bounds.
+- Evidence labels are incomplete: an unlabelled passage may also support an answer. Retrieval and citation scores can therefore be too low or too high.
 - Refusal questions were made by removing evidence and every passage that contains the answer text. A few could still be answerable through a paraphrase.
+- The oracle systems get the annotated passages. They are a check of the generator and not an upper limit for a full system.
 - English only. Passages are given as text, so PDF reading and chunk quality are not tested.
 - Short answers only. Long-form writing quality is not measured.
 - A correct answer is not proof that the system used the evidence. Read it together with the citation scores.

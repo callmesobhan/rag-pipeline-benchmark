@@ -34,6 +34,8 @@ Hardware: NVIDIA L4 24 GB. Server: vllm 0.35.0.
 
 Hardware: Apple M3, 16 GB RAM. Server: none.
 
+Exploratory: do not read these rows as the effect of corpus size. They were measured with v1.0.0, where the 25% and 50% samples held every FinQA page, part of MuSiQue and no PubMedQA abstract. `setup_s` is the first search, which builds the index or loads the model; `hybrid` reuses what `bm25` and `dense` built. `peak_memory_mb` is the highest value of the process so far, so it includes the rows above.
+
 | retriever | documents | setup_s | p50_ms | p95_ms | peak_memory_mb |
 | --- | --- | --- | --- | --- | --- |
 | bm25 | 2397 | 0.28 | 5.11 | 12.3 | 146.9 |

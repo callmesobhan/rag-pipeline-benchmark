@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -66,7 +67,8 @@ def _timed(fn: Callable[[], Any]) -> float:
 
 def measure_retrieval(cases: list[EvalCase], corpus: dict[str, str], searchers: tuple[str, ...] = SEARCHERS) -> list[dict[str, Any]]:
     rows = []
-    ids = sorted(corpus)  # content hashes, so a prefix is a random sample
+    # IDs start with the source name, so they are hashed: a prefix is then a random sample of all sources
+    ids = sorted(corpus, key=lambda d: hashlib.sha256(d.encode()).hexdigest())
     for fraction in FRACTIONS:
         sub = {d: corpus[d] for d in ids[: max(1, round(len(ids) * fraction))]}
         index = Index(sub)
@@ -94,12 +96,25 @@ def measure_generation(cases: list[EvalCase], corpus: dict[str, str], generate: 
     return rows
 
 
+V1_0_0_SAMPLES = (
+    "Exploratory: do not read these rows as the effect of corpus size. They were measured with v1.0.0, where the 25% and 50% samples "
+    "held every FinQA page, part of MuSiQue and no PubMedQA abstract. "
+)
+RETRIEVAL_NOTE = (
+    "`setup_s` is the first search, which builds the index or loads the model; "
+    "`hybrid` reuses what `bm25` and `dense` built. `peak_memory_mb` is the highest value of the process so far, so it includes the rows above."
+)
+
+
 def render(folder: Path) -> str:
     """Tables for every `*.json` in `folder`."""
     out = ["Times depend on the hardware. Compare them only within one table.", ""]
     for path in sorted(folder.glob("*.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         head = list(data["rows"][0])
-        out += [f"## {path.stem}", "", f"Hardware: {data['hardware']}. Server: {data['server']}.", "", "| " + " | ".join(head) + " |", "|" + " --- |" * len(head)]
+        out += [f"## {path.stem}", "", f"Hardware: {data['hardware']}. Server: {data['server']}.", ""]
+        if path.stem == "retrieval":
+            out += [("" if data.get("sampling") == "id_hash" else V1_0_0_SAMPLES) + RETRIEVAL_NOTE, ""]
+        out += ["| " + " | ".join(head) + " |", "|" + " --- |" * len(head)]
         out += ["| " + " | ".join("not measured" if r[h] is None else str(r[h]) for h in head) + " |" for r in data["rows"]] + [""]
     return "\n".join(out)
