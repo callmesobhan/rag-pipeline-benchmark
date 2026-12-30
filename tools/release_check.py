@@ -24,6 +24,7 @@ from rageval.bench.score import leaderboard, render_leaderboard  # noqa: E402
 
 BENCH, DATA = ROOT / "benchmark/v1", ROOT / "benchmark/data"
 HIGH_ERROR_RATE = 0.05
+VERSION = "1.0.1"  # the software release. The benchmark data and scores stay version 1
 problems: list[str] = []
 notices: list[str] = []  # valid but surprising results: publish them with an explanation
 
@@ -120,7 +121,9 @@ def validation() -> None:
 def speeds() -> None:
     folder = BENCH / "speed"
     rows = json.loads((folder / "retrieval.json").read_text(encoding="utf-8"))["rows"]
-    need({(r["retriever"]) for r in rows} == set(speed.SEARCHERS) and len(rows) == len(speed.SEARCHERS) * len(speed.FRACTIONS), "speed: retrieval measurements are incomplete")
+    total = json.loads((BENCH / "manifest.json").read_text(encoding="utf-8"))["stats"]["corpus_docs"]
+    grid = [(s, round(total * f)) for f in speed.FRACTIONS for s in speed.SEARCHERS]
+    need([(r["retriever"], r["documents"]) for r in rows] == grid, "speed: retrieval measurements are incomplete")
     used: set[str] = set()
     for g in generators():
         info = json.loads((folder / f"{g}.json").read_text(encoding="utf-8"))
@@ -151,19 +154,19 @@ def published() -> None:
     need(git("rev-parse", "origin/main").strip() == head, "this checkout is not the public main")
     runs = gh("run", "list", "--workflow", "ci.yml", "--branch", "main", "--commit", head, "--json", "status,conclusion")
     need(runs and runs[0]["conclusion"] == "success", "CI has not passed on this commit of main")
-    release = gh("release", "view", "v1.0.0", "--json", "isDraft,isPrerelease")
-    need(not release["isDraft"] and not release["isPrerelease"], "release v1.0.0 is a draft or pre-release")
-    tag = git("rev-list", "-n", "1", "v1.0.0").strip()
-    need(git("merge-base", tag, head).strip() == tag, "tag v1.0.0 is not on main")
+    release = gh("release", "view", f"v{VERSION}", "--json", "isDraft,isPrerelease")
+    need(not release["isDraft"] and not release["isPrerelease"], f"release v{VERSION} is a draft or pre-release")
+    tag = git("rev-list", "-n", "1", f"v{VERSION}").strip()
+    need(git("merge-base", tag, head).strip() == tag, f"tag v{VERSION} is not on main")
     # Zenodo gives the DOI after the release, so these two files may be newer than the tag
     later = set(git("diff", "--name-only", tag, head).split()) - {"README.md", "CITATION.cff"}
-    need(not later, f"changed since v1.0.0: {sorted(later)}")
+    need(not later, f"changed since v{VERSION}: {sorted(later)}")
     repo = gh("repo", "view", "--json", "visibility,nameWithOwner")
     need(repo["visibility"] == "PUBLIC", "the repository is not public")
     dois = [set(re.findall(r"10\.5281/zenodo\.(\d+)", (ROOT / f).read_text(encoding="utf-8"))) for f in ("README.md", "CITATION.cff")]
     need(dois[0] and dois[0] == dois[1], "README.md and CITATION.cff must give the same Zenodo DOI")
     for number in sorted(dois[0] | dois[1]):
-        need(f"{repo['nameWithOwner']}/tree/v1.0.0" in zenodo_record(number), f"Zenodo record {number} is not release v1.0.0 of this repository")
+        need(f"{repo['nameWithOwner']}/tree/v{VERSION}" in zenodo_record(number), f"Zenodo record {number} is not release v{VERSION} of this repository")
 
 
 def documents() -> None:
@@ -174,7 +177,7 @@ def documents() -> None:
     need("not peer reviewed" in readme, "README must say 'not peer reviewed' until a paper is accepted")
     version = re.search(r'^version = "(.+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     cited = re.search(r'^version: "?([^"\n]+)', (ROOT / "CITATION.cff").read_text(encoding="utf-8"), re.M)
-    need(version and cited and version[1] == cited[1] == "1.0.0", "pyproject.toml and CITATION.cff must both say 1.0.0")
+    need(version and cited and version[1] == cited[1] == VERSION, f"pyproject.toml and CITATION.cff must both say {VERSION}")
 
 
 def repository() -> None:

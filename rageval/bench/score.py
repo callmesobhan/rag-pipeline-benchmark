@@ -236,6 +236,10 @@ def render_leaderboard(board: dict[str, Any]) -> str:
         cells = [r["system"], f"{r['primary']:.3f} ({r['ci95'][0]:.3f} to {r['ci95'][1]:.3f})", *(f"{r['strata'][s]:.3f}" for s in strata)]
         cells += [f"{r[k]:.3f}" for k in ("recall_at_5", "ndcg_at_5", "evidence_f1", "over_abstention")] + [str(r["errors"])]
         lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "", "The intervals below are for one pair at a time and are not corrected for the number of pairs. \"Different?\" uses the Holm-corrected p-value, "
+        "so an interval can leave out 0 while the answer is \"not shown\". Both describe these saved answers on these questions, not new runs of the models.",
+    ]
     lines += ["", "| Pair | Difference (95% CI) | Holm p | Different? |", "| --- | --- | --- | --- |"]
     for p in board["pairs"]:
         lines.append(f"| {p['a']} - {p['b']} | {p['diff']:+.3f} ({p['ci95'][0]:+.3f} to {p['ci95'][1]:+.3f}) | {p['p_holm']:.4f} | {'yes' if p['significant'] else 'not shown'} |")

@@ -6,7 +6,6 @@
 *Evaluate, diagnose, and statistically compare any Retrieval-Augmented Generation pipeline with deterministic verifiers, pluggable entailment backends, corpus ingestion audits, and paired statistical tests*
 
 [![CI](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25767216.svg)](https://doi.org/10.5281/zenodo.25767216)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-10b981)](#hardware-tier-system-offline-local-gpu-first)
@@ -24,7 +23,7 @@ It combines:
 - **Per-Sentence Citation Auditing**: pluggable `EntailmentBackend` (`lexical_overlap_proxy` by default, optional local `NLIEntailmentBackend`, or `JudgeEntailmentBackend`), ALCE necessity-based citation precision, citation laundering detection, and author-year / bracketed / trailing citation parsing.
 - **Independent Corpus Ingestion Auditing**: audits raw PDFs/Markdown/text independently of the RAG pipeline's self-report and computes per-question `effective_recall`.
 - **Statistical A/B Engine**: paired bootstrap 95% CIs, exact/Monte-Carlo paired permutation tests, Holm–Bonferroni multiple-comparison adjustment, paired Cohen's $d_z$, tie-corrected Wilcoxon signed-rank tests, low-power (`min_attainable_p >= 0.05`) warnings, and PPI++ single/paired-difference estimators.
-- **Reproducible Provenance**: strict SHA-256 dataset verification, `run_manifest.json` resume validation, per-case crash isolation (`status="error"`), and mandatory `--allow-mock` + `MOCK — NOT A MEASUREMENT` watermarks whenever mock components are used.
+- **Reproducible Provenance**: strict SHA-256 dataset verification, `run_manifest.json` resume validation that includes the content of the `--corpus` folder, isolation of failed pipeline queries (`status="error"`; an error inside a metric stops the run, and finished cases are kept for the resume), and mandatory `--allow-mock` + `MOCK — NOT A MEASUREMENT` watermarks whenever mock components are used.
 
 ---
 
@@ -45,7 +44,7 @@ python -m rageval.bench score     # recompute the leaderboard from the archived 
 python tools/release_check.py     # check the whole release
 ```
 
-Status: public release (`v1.0.0`, DOI: [10.5281/zenodo.25767216](https://doi.org/10.5281/zenodo.25767216)), not peer reviewed. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
+Status: public release (`v1.0.1`), not peer reviewed. `v1.0.1` corrects the documentation and the evaluation tool. The questions, answers and scores are the same as in `v1.0.0`. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
 
 ---
 
@@ -209,6 +208,10 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 ---
 
 ## 🚨 Breaking Changes
+
+- **Version 1.0.1 notices a changed corpus.** A resume stops if a `.pdf`, `.md` or `.txt` file in the `--corpus` folder was added, removed, moved or edited, or if the folder is given in only one of the two runs. `--force-resume` continues and marks the run as mixed. Runs from before 1.0.1 resume with `corpus_sha256` listed as unverified. An index that your pipeline keeps elsewhere is not covered: give it a version in `pipeline_version`. The run folder must be outside the corpus folder.
+- **Version 1.0.1 writes `run_manifest.json` before the first question**, so the resume of an interrupted run is checked too. A run that an older version left without a manifest resumes as unverified.
+- **Version 1.0.1 pins the revision of the default NLI model.** Older runs with `--entailment-backend nli` need `--force-resume` and are scored again.
 
 - **Version 1.0.0 changes scores. Rescore both sides of any comparison:**
   - `citation_recall` counts an uncited factual sentence as 0, as ALCE does. `citation_f1` changes with it.

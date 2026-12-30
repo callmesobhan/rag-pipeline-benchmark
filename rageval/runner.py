@@ -32,6 +32,7 @@ from rageval.metrics.ingestion import (
     CorpusAuditReport,
     audit_corpus,
     compute_per_question_effective_recall,
+    corpus_sha256,
 )
 from rageval.metrics.ir import compute_ir_metrics
 from rageval.metrics.numeric import (
@@ -64,6 +65,7 @@ _SCORING_PROVENANCE_KEYS = (
 
 _RESPONSE_PROVENANCE_KEYS = (
     "dataset_sha256",
+    "corpus_sha256",
     "cases_fingerprint",
     "adapter_specs",
     "prompt_template_hashes",
@@ -826,6 +828,8 @@ class BenchmarkRunner:
 
         rid = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
         run_dir = self.output_root / rid
+        if corpus_dir is not None and run_dir.resolve().is_relative_to(Path(corpus_dir).resolve()):
+            raise ValueError(f"The run folder {run_dir} is inside the corpus folder {corpus_dir}. Reports would count as corpus files.")
 
         # D3: Non-resume run into an existing run directory must refuse or archive the old run
         if not resume and run_dir.exists():
@@ -874,6 +878,7 @@ class BenchmarkRunner:
         manifest: dict[str, Any] = {
             "run_id": rid,
             "dataset_sha256": dataset_sha256,
+            "corpus_sha256": corpus_sha256(corpus_dir) if corpus_dir is not None else None,
             "cases_fingerprint": cases_fp,
             "reference_free": self.reference_free,
             "judge_models": self._judge_models(),
@@ -896,6 +901,7 @@ class BenchmarkRunner:
         manifest_path = run_dir / "run_manifest.json"
         compared_keys = (
             "dataset_sha256",
+            "corpus_sha256",
             "cases_fingerprint",
             "judge_models",
             "reference_free",
@@ -947,6 +953,10 @@ class BenchmarkRunner:
             unverified_acc: set[str] = set()
             weak_reasons_acc: dict[str, str] = {}
             for key in compared_keys:
+                if key == "corpus_sha256" and key not in prev:  # manifest from before 1.0.1
+                    upgraded_acc.add(key)
+                    unverified_acc.add(key)
+                    continue
                 matched, upgraded, unverified, weak_r = _compare_manifest_key(
                     key,
                     prev.get(key),
@@ -1011,6 +1021,18 @@ class BenchmarkRunner:
                 if changed_response_keys:
                     mixed_provenance = True
                     mixed_keys = sorted(set(mixed_keys) | set(changed_response_keys))
+                    # On disk before the first new answer, so an interruption cannot hide the mix
+                    new_inputs = {k: manifest[k] for k in changed_response_keys}
+                    marked = {**prev, **new_inputs, "mixed_provenance": True, "mixed_keys": mixed_keys, "manifest_history": prior_manifest_history}
+                    manifest_path.write_text(json.dumps(marked, indent=2, ensure_ascii=False), encoding="utf-8")
+        else:
+            left = [r for p in run_dir.rglob("records.jsonl") for r in load_checkpoint_records(p)]
+            if left:  # interrupted before 1.0.1, which wrote the manifest last
+                provenance_unverified_keys = sorted(_RESPONSE_PROVENANCE_KEYS)
+                manifest["provenance_unverified_keys"] = provenance_unverified_keys
+            # Before the first answer, so the resume of an interrupted run is checked too. The mock guard below may still refuse
+            if current_is_mock or force_resume or not any(r.is_mock for r in left):
+                manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
         # Layer E: Independent Corpus Ingestion Coverage Gate (never replaced by adapter self-report)
         corpus_audit: CorpusAuditReport | None = None

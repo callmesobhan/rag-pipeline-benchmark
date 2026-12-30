@@ -6,6 +6,8 @@
 
 ## 1. Comparative Matrix vs. Existing Frameworks
 
+This table is a reading of the cited papers and public documentation. The other tools were not installed or tested, no versions were compared, and they may have changed since. "No" means "not found".
+
 | Capability | RAGAS (EACL 2024) | ARES (NAACL 2024) | RAGChecker (NeurIPS 2024) | RGB (AAAI 2024) | ALCE (EMNLP 2023) | TruLens / DeepEval | **`rag-pipeline-benchmark`** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Core RAG Triad (Faithfulness, Relevancy, Context P/R) | Yes | Yes | Partial | No | No | Yes | **Yes (Layer A)** |

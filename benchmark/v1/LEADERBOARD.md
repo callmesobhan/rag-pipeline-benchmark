@@ -20,6 +20,8 @@
 | always_abstain | 0.250 (0.250 to 0.250) | 0.000 | 0.000 | 1.000 | 0.000 | 0.000 | 0.000 | 0.000 | 1.000 | 0 |
 | closed_book__mistral-7b | 0.195 (0.169 to 0.222) | 0.133 | 0.035 | 0.247 | 0.365 | 0.000 | 0.000 | 0.000 | 0.109 | 0 |
 
+The intervals below are for one pair at a time and are not corrected for the number of pairs. "Different?" uses the Holm-corrected p-value, so an interval can leave out 0 while the answer is "not shown". Both describe these saved answers on these questions, not new runs of the models.
+
 | Pair | Difference (95% CI) | Holm p | Different? |
 | --- | --- | --- | --- |
 | oracle__qwen3-32b-awq - oracle__qwen3-8b | +0.057 (+0.030 to +0.083) | 0.0086 | yes |

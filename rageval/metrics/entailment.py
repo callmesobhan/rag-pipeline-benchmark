@@ -314,17 +314,23 @@ class LexicalOverlapProxyBackend:
         return None if unverified else True
 
 
+NLI_MODEL = "cross-encoder/nli-deberta-v3-base"
+NLI_REVISION = "6c749ce3425cd33b46d187e45b92bbf96ee12ec7"  # the revision that VALIDATION.md reports
+
+
 class NLIEntailmentBackend:
     """Optional offline local NLI Cross-Encoder backend (e.g., DeBERTa-v3 MNLI)."""
 
     def __init__(
         self,
-        model_name: str = "cross-encoder/nli-deberta-v3-base",
+        model_name: str = NLI_MODEL,
         *,
         threshold: float = 0.5,
+        revision: str | None = None,
     ) -> None:
         self.model_name = model_name
         self.threshold = threshold
+        self.revision = revision or (NLI_REVISION if model_name == NLI_MODEL else None)
         self.name = f"nli:{model_name}"
         self._model: Any = None
         self._entailment_index: int | None = None
@@ -333,7 +339,7 @@ class NLIEntailmentBackend:
         if self._model is None:
             from sentence_transformers import CrossEncoder  # type: ignore[import-not-found]
 
-            self._model = CrossEncoder(self.model_name)
+            self._model = CrossEncoder(self.model_name, revision=self.revision)
             id2label = getattr(getattr(self._model, "config", None), "id2label", None) or {}
             entail_idx: int | None = None
             for idx, label in id2label.items():
@@ -351,6 +357,7 @@ class NLIEntailmentBackend:
     def config(self) -> dict[str, Any]:
         return {
             "model_name": self.model_name,
+            "revision": self.revision,
             "threshold": self.threshold,
         }
 

@@ -9,6 +9,7 @@ Detects silent PDF/document ingestion blind spots:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import zlib
 from dataclasses import dataclass, field
@@ -132,6 +133,18 @@ def extract_pdf_page_texts(pdf_path: Path) -> list[str | None]:
         return _extract_pdf_pages_fallback(pdf_path)
 
 
+def _corpus_files(corpus_path: Path) -> list[Path]:
+    return sorted(p for p in corpus_path.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIT_EXTENSIONS)
+
+
+def corpus_sha256(corpus_dir: Path | str) -> str:
+    """SHA-256 over the relative path and content of every file that `audit_corpus` reads."""
+    root = Path(corpus_dir)
+    files = {p.relative_to(root).as_posix(): p for p in _corpus_files(root)}
+    lines = [f"{hashlib.sha256(files[name].read_bytes()).hexdigest()}  {name}\n" for name in sorted(files)]
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
 def audit_corpus(
     corpus_dir: Path | str,
     *,
@@ -147,11 +160,7 @@ def audit_corpus(
         diagnostics = []
         total_files = 0
         if corpus_path.exists():
-            files = sorted(
-                p
-                for p in corpus_path.rglob("*")
-                if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIT_EXTENSIONS
-            )
+            files = _corpus_files(corpus_path)
             total_files = len(files)
             for file_path in files:
                 rel = file_path.name

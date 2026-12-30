@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rageval.bench import baselines, build, speed, validate
 from rageval.bench.score import Prediction, leaderboard, render_leaderboard
+from rageval.metrics.entailment import NLI_MODEL, NLI_REVISION
 
 DATA = Path("benchmark/data")  # git-ignored: third-party text
 BENCH = Path("benchmark/v1")  # committed: IDs, hashes, predictions and scores
@@ -48,7 +49,7 @@ def _validate(_: argparse.Namespace) -> None:
     rag = dev[:1000] + [i for i in rag if i["split"] == "test"]
     expert = validate.expertqa_items(lines("expertqa", "data/r2_compiled_anon.jsonl"))
     evouna = [i for f in ("NQ", "TQ") for i in validate.evouna_items(json.loads(validate.fetch("evouna", f"EVOUNA/{f}.json")))]
-    nli_model = ("cross-encoder/nli-deberta-v3-base", "6c749ce3425cd33b46d187e45b92bbf96ee12ec7")
+    nli_model = (NLI_MODEL, NLI_REVISION)
     nli = validate.nli_risk(*nli_model)
     jobs: list[tuple[str, list, str, Callable[[str, str], float]]] = [
         ("faithfulness_ragtruth", rag, "lexical_overlap", validate.lexical_risk),
@@ -77,6 +78,8 @@ def _speed(args: argparse.Namespace) -> None:
     out = BENCH / "speed"
     out.mkdir(parents=True, exist_ok=True)
     data = {"hardware": args.hardware, "server": args.server, "gpu": gpu, "rows": rows}
+    if not args.generator:
+        data["sampling"] = "id_hash"
     (out / f"{args.generator or 'retrieval'}.json").write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
     (BENCH / "SPEED.md").write_text(speed.render(out), encoding="utf-8")
     print(speed.render(out))
