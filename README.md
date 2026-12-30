@@ -6,6 +6,7 @@
 *Evaluate, diagnose, and statistically compare any Retrieval-Augmented Generation pipeline with deterministic verifiers, pluggable entailment backends, corpus ingestion audits, and paired statistical tests*
 
 [![CI](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25805463.svg)](https://doi.org/10.5281/zenodo.25805463)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-10b981)](#hardware-tier-system-offline-local-gpu-first)
@@ -44,7 +45,7 @@ python -m rageval.bench score     # recompute the leaderboard from the archived 
 python tools/release_check.py     # check the whole release
 ```
 
-Status: public release (`v1.0.1`), not peer reviewed. `v1.0.1` corrects the documentation and the evaluation tool. The questions, answers and scores are the same as in `v1.0.0`. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
+Status: public release (`v1.0.1`, DOI: [10.5281/zenodo.25805463](https://doi.org/10.5281/zenodo.25805463)), not peer reviewed. `v1.0.1` corrects the documentation and the evaluation tool. The questions, answers and scores are the same as in `v1.0.0`. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
 
 ---
 
