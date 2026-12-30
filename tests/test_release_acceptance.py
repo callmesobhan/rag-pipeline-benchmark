@@ -24,6 +24,7 @@ from rageval.bench.score import (
     score_system,
     token_f1,
 )
+from rageval.cli import main as cli_main
 from rageval.datasets.loader import load_dataset
 from rageval.judges.base import JudgeResponse, JudgeTelemetry
 from rageval.judges.consensus import DualJudgeConsensus
@@ -620,7 +621,7 @@ def ask_and_count(question, **_):
 
 def corpus_run(tmp_path, corpus, **kw):
     ask = GenericCallableAdapter("p", query_fn=ask_and_count)
-    return BenchmarkRunner(output_root=tmp_path / "runs").run([ask], [EvalCase("q1", "x?", reference_answer="yes")], corpus_dir=corpus, run_id="r", ingest_corpus=False, **kw)
+    return BenchmarkRunner(output_root=tmp_path / "runs").run([ask], [EvalCase("q1", "x?", reference_answer="yes")], corpus_dir=corpus, run_id="r", **{"ingest_corpus": False, **kw})
 
 
 def change(corpus: Path, how: str) -> None:
@@ -705,6 +706,94 @@ def test_g1_an_interrupted_run_is_checked_too(tmp_path, monkeypatch, version):
         run(resume=True)
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_h1_resume_stops_when_the_ingestion_mode_changed(tmp_path, monkeypatch, first):
+    corpus, ingested = tmp_path / "corpus", []
+    corpus.mkdir()
+    ASKED.clear()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    monkeypatch.setattr(GenericCallableAdapter, "ingest", lambda self, folder: ingested.append(folder))
+    corpus_run(tmp_path, corpus, ingest_corpus=first)
+    assert not corpus_run(tmp_path, corpus, ingest_corpus=first).manifest["mixed_provenance"] and len(ASKED) == 1
+    before = len(ingested)
+    with pytest.raises(ValueError, match="corpus_ingest"):
+        corpus_run(tmp_path, corpus, ingest_corpus=not first)
+    assert len(ingested) == before  # refused before the adapter touches its index
+    path = tmp_path / "runs" / "r" / "run_manifest.json"
+
+    def stop(self, folder):
+        raise RuntimeError("stopped")
+
+    if not first:  # an interrupted forced resume keeps the mark
+        monkeypatch.setattr(GenericCallableAdapter, "ingest", stop)
+        with pytest.raises(RuntimeError, match="stopped"):
+            corpus_run(tmp_path, corpus, ingest_corpus=True, force_resume=True)
+        on_disk = json.loads(path.read_text(encoding="utf-8"))
+        assert on_disk["mixed_keys"] == ["corpus_ingest"] and on_disk["corpus_ingest"] == "run"
+        monkeypatch.setattr(GenericCallableAdapter, "ingest", lambda self, folder: None)
+    forced = corpus_run(tmp_path, corpus, ingest_corpus=not first, force_resume=True).manifest
+    assert forced["mixed_provenance"] and forced["mixed_keys"] == ["corpus_ingest"]
+
+
+def test_h1_old_manifests_and_runs_without_a_corpus(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    corpus_run(tmp_path, corpus)
+    path = tmp_path / "runs" / "r" / "run_manifest.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    del old["corpus_ingest"]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    manifest = corpus_run(tmp_path, corpus, ingest_corpus=True).manifest
+    assert manifest["provenance_unverified_keys"] == ["corpus_ingest"] and not manifest["mixed_provenance"]
+    for mode in (False, True):  # without a corpus nothing is ingested, so the mode does not matter
+        assert corpus_run(tmp_path / "none", None, ingest_corpus=mode).manifest["corpus_ingest"] is None
+
+
+@pytest.mark.parametrize("change_now", ["corpus_sha256", "corpus_ingest"])
+def test_h1_an_interrupted_resume_of_an_old_run_is_checked_too(tmp_path, monkeypatch, change_now):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.md").write_text("a healthy page of text " * 20, encoding="utf-8")
+    corpus_run(tmp_path, corpus)
+    path = tmp_path / "runs" / "r" / "run_manifest.json"
+    old = {k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items() if k not in ("corpus_sha256", "corpus_ingest")}
+    path.write_text(json.dumps(old), encoding="utf-8")
+
+    def stop(self, folder):
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(GenericCallableAdapter, "ingest", stop)
+    with pytest.raises(RuntimeError, match="stopped"):
+        corpus_run(tmp_path, corpus, ingest_corpus=True)
+    monkeypatch.undo()
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert on_disk["provenance_unverified_keys"] == ["corpus_ingest", "corpus_sha256"] and not on_disk["mixed_provenance"]
+    if change_now == "corpus_sha256":
+        change(corpus, "edit")
+    with pytest.raises(ValueError, match=change_now):
+        corpus_run(tmp_path, corpus, ingest_corpus=change_now == "corpus_sha256")
+
+
+@pytest.mark.parametrize("flags, want", [([], True), (["--skip-ingest"], False)])
+def test_h1_skip_ingest_reaches_the_runner(tmp_path, monkeypatch, flags, want):
+    seen = {}
+
+    def stop(self, **kw):
+        seen.update(kw)
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(BenchmarkRunner, "run", stop)
+    data, config, corpus = tmp_path / "data.jsonl", tmp_path / "config.yaml", tmp_path / "corpus"
+    corpus.mkdir()
+    data.write_text(json.dumps({"case_id": "q", "question": "x?", "reference_answer": "yes"}), encoding="utf-8")
+    config.write_text(json.dumps({"pipelines": [{"name": "p", "adapter": "mock"}]}), encoding="utf-8")
+    paths = ["--config", str(config), "--dataset", str(data), "--corpus", str(corpus), "--output-dir", str(tmp_path / "runs")]
+    with pytest.raises(RuntimeError, match="stopped"):
+        cli_main(["run", *paths, "--allow-mock", "--no-strict-hash", *flags])
+    assert seen["ingest_corpus"] is want
+
+
 def test_g1_output_inside_the_corpus_is_refused(tmp_path):
     for corpus in (tmp_path, tmp_path / "runs", tmp_path / "runs" / "r"):
         with pytest.raises(ValueError, match="inside the corpus folder"):
@@ -730,7 +819,8 @@ def test_g2_only_old_speed_rows_get_the_old_warning(tmp_path):
     data = {"hardware": "h", "server": "s", "rows": [{"retriever": "bm25", "documents": 1}]}
     for extra, warned in (({}, True), ({"sampling": "id_hash"}, False)):
         (tmp_path / "retrieval.json").write_text(json.dumps({**data, **extra}), encoding="utf-8")
-        assert ("Exploratory" in speed.render(tmp_path)) is warned and "setup_s" in speed.render(tmp_path)
+        text = speed.render(tmp_path)
+        assert ("no PubMedQA abstract" in text) is warned and "Exploratory" in text and "setup_s" in text
 
 
 def test_g2_speed_samples_hold_every_source(monkeypatch):

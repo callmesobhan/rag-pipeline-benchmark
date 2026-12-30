@@ -6,7 +6,6 @@
 *Evaluate, diagnose, and statistically compare any Retrieval-Augmented Generation pipeline with deterministic verifiers, pluggable entailment backends, corpus ingestion audits, and paired statistical tests*
 
 [![CI](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml/badge.svg)](https://github.com/callmesobhan/rag-pipeline-benchmark/actions/workflows/ci.yml)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25805463.svg)](https://doi.org/10.5281/zenodo.25805463)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](pyproject.toml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-10b981)](#hardware-tier-system-offline-local-gpu-first)
@@ -45,7 +44,7 @@ python -m rageval.bench score     # recompute the leaderboard from the archived 
 python tools/release_check.py     # check the whole release
 ```
 
-Status: public release (`v1.0.1`, DOI: [10.5281/zenodo.25805463](https://doi.org/10.5281/zenodo.25805463)), not peer reviewed. `v1.0.1` corrects the documentation and the evaluation tool. The questions, answers and scores are the same as in `v1.0.0`. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
+Status: public release (`v1.0.2`), not peer reviewed. `v1.0.1` and `v1.0.2` correct the documentation and the evaluation tool. The questions, answers and scores are the same as in `v1.0.0`. The rest of this README describes the general evaluation tool, whose heuristic and judge metrics stay experimental and do not enter the benchmark score.
 
 ---
 
@@ -210,6 +209,7 @@ Expected JSON response schema (`retrieved_chunks` at top level, under `choices[0
 
 ## 🚨 Breaking Changes
 
+- **Version 1.0.2 notices a changed ingestion mode.** A resume stops if only one of the two runs used `--skip-ingest`, because the answers could come from different indexes. Resume with the same setting, use a new `--run-id`, or continue with `--force-resume`, which marks the run as mixed. Runs from before 1.0.2 resume with `corpus_ingest` listed as unverified.
 - **Version 1.0.1 notices a changed corpus.** A resume stops if a `.pdf`, `.md` or `.txt` file in the `--corpus` folder was added, removed, moved or edited, or if the folder is given in only one of the two runs. `--force-resume` continues and marks the run as mixed. Runs from before 1.0.1 resume with `corpus_sha256` listed as unverified. An index that your pipeline keeps elsewhere is not covered: give it a version in `pipeline_version`. The run folder must be outside the corpus folder.
 - **Version 1.0.1 writes `run_manifest.json` before the first question**, so the resume of an interrupted run is checked too. A run that an older version left without a manifest resumes as unverified.
 - **Version 1.0.1 pins the revision of the default NLI model.** Older runs with `--entailment-backend nli` need `--force-resume` and are scored again.

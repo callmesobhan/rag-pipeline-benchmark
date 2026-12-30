@@ -24,7 +24,7 @@ from rageval.bench.score import leaderboard, render_leaderboard  # noqa: E402
 
 BENCH, DATA = ROOT / "benchmark/v1", ROOT / "benchmark/data"
 HIGH_ERROR_RATE = 0.05
-VERSION = "1.0.1"  # the software release. The benchmark data and scores stay version 1
+VERSION = "1.0.2"  # the software release. The benchmark data and scores stay version 1
 problems: list[str] = []
 notices: list[str] = []  # valid but surprising results: publish them with an explanation
 

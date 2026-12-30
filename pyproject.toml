@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rag-pipeline-benchmark"
-version = "1.0.1"
+version = "1.0.2"
 description = "Standalone, adapter-decoupled 6-layer RAG evaluation, A/B auditing, and benchmarking framework."
 readme = "README.md"
 requires-python = ">=3.10"

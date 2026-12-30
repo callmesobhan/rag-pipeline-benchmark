@@ -62,6 +62,9 @@ BUGS = [
     ("bench/speed.py", "hashlib.sha256(d.encode()).hexdigest()", "d"),
     ("runner.py", "if current_is_mock or force_resume or not any(r.is_mock for r in left):", "if False:"),
     ("runner.py", "{**prev, **new_inputs,", "{**prev,"),
+    ("runner.py", "\"run\" if ingest_corpus else \"skipped\"", "\"run\""),
+    ("runner.py", "if new_response_keys:", "if mixed_provenance:"),
+    ("cli.py", "ingest_corpus=not args.skip_ingest", "ingest_corpus=True"),
 ]
 
 
