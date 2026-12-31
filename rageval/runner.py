@@ -66,6 +66,7 @@ _SCORING_PROVENANCE_KEYS = (
 _RESPONSE_PROVENANCE_KEYS = (
     "dataset_sha256",
     "corpus_sha256",
+    "corpus_ingest",
     "cases_fingerprint",
     "adapter_specs",
     "prompt_template_hashes",
@@ -879,6 +880,7 @@ class BenchmarkRunner:
             "run_id": rid,
             "dataset_sha256": dataset_sha256,
             "corpus_sha256": corpus_sha256(corpus_dir) if corpus_dir is not None else None,
+            "corpus_ingest": None if corpus_dir is None else "run" if ingest_corpus else "skipped",
             "cases_fingerprint": cases_fp,
             "reference_free": self.reference_free,
             "judge_models": self._judge_models(),
@@ -902,6 +904,7 @@ class BenchmarkRunner:
         compared_keys = (
             "dataset_sha256",
             "corpus_sha256",
+            "corpus_ingest",
             "cases_fingerprint",
             "judge_models",
             "reference_free",
@@ -949,11 +952,12 @@ class BenchmarkRunner:
             provenance_weak_reasons = dict(prev.get("provenance_weak_reasons") or {})
 
             changed_keys: list[str] = []
+            new_response_keys = [k for k in ("corpus_sha256", "corpus_ingest") if k not in prev]  # manifest from before 1.0.1 or 1.0.2
             upgraded_acc: set[str] = set()
             unverified_acc: set[str] = set()
             weak_reasons_acc: dict[str, str] = {}
             for key in compared_keys:
-                if key == "corpus_sha256" and key not in prev:  # manifest from before 1.0.1
+                if key in new_response_keys:
                     upgraded_acc.add(key)
                     unverified_acc.add(key)
                     continue
@@ -1021,10 +1025,13 @@ class BenchmarkRunner:
                 if changed_response_keys:
                     mixed_provenance = True
                     mixed_keys = sorted(set(mixed_keys) | set(changed_response_keys))
-                    # On disk before the first new answer, so an interruption cannot hide the mix
-                    new_inputs = {k: manifest[k] for k in changed_response_keys}
-                    marked = {**prev, **new_inputs, "mixed_provenance": True, "mixed_keys": mixed_keys, "manifest_history": prior_manifest_history}
-                    manifest_path.write_text(json.dumps(marked, indent=2, ensure_ascii=False), encoding="utf-8")
+                    new_response_keys += changed_response_keys
+            if new_response_keys:
+                # On disk before the first new answer, so an interruption cannot hide the change
+                new_inputs = {k: manifest[k] for k in new_response_keys}
+                marked = {**prev, **new_inputs, "mixed_provenance": mixed_provenance, "mixed_keys": mixed_keys}
+                marked.update(provenance_unverified_keys=provenance_unverified_keys, manifest_history=prior_manifest_history)
+                manifest_path.write_text(json.dumps(marked, indent=2, ensure_ascii=False), encoding="utf-8")
         else:
             left = [r for p in run_dir.rglob("records.jsonl") for r in load_checkpoint_records(p)]
             if left:  # interrupted before 1.0.1, which wrote the manifest last

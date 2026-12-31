@@ -100,6 +100,10 @@ V1_0_0_SAMPLES = (
     "Exploratory: do not read these rows as the effect of corpus size. They were measured with v1.0.0, where the 25% and 50% samples "
     "held every FinQA page, part of MuSiQue and no PubMedQA abstract. "
 )
+HASH_SAMPLES = (
+    "Exploratory: the 25% and 50% samples are random parts of the corpus, without a fixed share for each source, and all rows were "
+    "measured once in one process. "
+)
 RETRIEVAL_NOTE = (
     "`setup_s` is the first search, which builds the index or loads the model; "
     "`hybrid` reuses what `bm25` and `dense` built. `peak_memory_mb` is the highest value of the process so far, so it includes the rows above."
@@ -114,7 +118,7 @@ def render(folder: Path) -> str:
         head = list(data["rows"][0])
         out += [f"## {path.stem}", "", f"Hardware: {data['hardware']}. Server: {data['server']}.", ""]
         if path.stem == "retrieval":
-            out += [("" if data.get("sampling") == "id_hash" else V1_0_0_SAMPLES) + RETRIEVAL_NOTE, ""]
+            out += [(HASH_SAMPLES if data.get("sampling") == "id_hash" else V1_0_0_SAMPLES) + RETRIEVAL_NOTE, ""]
         out += ["| " + " | ".join(head) + " |", "|" + " --- |" * len(head)]
         out += ["| " + " | ".join("not measured" if r[h] is None else str(r[h]) for h in head) + " |" for r in data["rows"]] + [""]
     return "\n".join(out)
